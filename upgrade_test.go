@@ -272,8 +272,7 @@ func prepareConfig(t *testing.T, testData string, config cosmovisor.Config) *cos
 
 	config.Home = tmpdir
 
-	err := os.Chdir(config.Root())
-	require.NoError(t, err)
+	t.Chdir(config.Root())
 
 	return &config
 }

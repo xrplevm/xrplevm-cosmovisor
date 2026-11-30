@@ -811,6 +811,9 @@ func (s *argsTestSuite) setupConfig(home string) string {
 }
 
 func (s *argsTestSuite) TestConfigFromFile() {
+	initialEnv := s.clearEnv()
+	defer s.setEnv(nil, initialEnv)
+
 	home := s.setUpDir()
 	// create a config file
 	cfgFilePath := s.setupConfig(home)
