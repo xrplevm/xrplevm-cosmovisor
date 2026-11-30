@@ -1,9 +1,11 @@
 package cosmovisor
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	dbm "github.com/cometbft/cometbft-db"
 	"github.com/stretchr/testify/require"
@@ -93,6 +95,87 @@ func TestParseUpgradeInfoFile(t *testing.T) {
 	}
 }
 
+func TestFileWatcherSkipUpgradeStopRace(t *testing.T) {
+	upgradeFile := filepath.Join(t.TempDir(), "upgrade-info.json")
+	require.NoError(t, os.WriteFile(upgradeFile, []byte(`{"name":"chain2","height":49}`), 0o600))
+
+	for range 20 {
+		fw := &fileWatcher{
+			filename: upgradeFile,
+			interval: time.Millisecond,
+			appArgs:  []string{"--unsafe-skip-upgrades", "49"},
+			cancel:   make(chan bool),
+			ticker:   time.NewTicker(time.Millisecond),
+		}
+		fw.MonitorUpdate(upgradetypes.Plan{})
+		time.Sleep(2 * time.Millisecond)
+		fw.Stop()
+		require.False(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	}
+}
+
+func TestFileWatcherStatusHeightCancelsOnStop(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "dummyd")
+	started := filepath.Join(home, "started")
+	script := fmt.Sprintf("#!/bin/sh\ntouch %q\nexec sleep 60\n", started)
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(bin, 0o700))
+
+	fw := &fileWatcher{
+		daemonHome: home,
+		currentBin: bin,
+		interval:   time.Hour,
+		cancel:     make(chan bool),
+		ticker:     time.NewTicker(time.Hour),
+	}
+	fw.MonitorUpdate(upgradetypes.Plan{})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := fw.statusHeight()
+		errCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	}, 5*time.Second, 5*time.Millisecond)
+
+	start := time.Now()
+	fw.Stop()
+
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+		require.Less(t, time.Since(start), 2*time.Second)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "statusHeight did not cancel when Stop() was called")
+	}
+}
+
+func TestFileWatcherStatusHeightTimesOut(t *testing.T) {
+	orig := statusProbeTimeout
+	statusProbeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { statusProbeTimeout = orig })
+
+	home := t.TempDir()
+	bin := filepath.Join(home, "dummyd")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 60\n"), 0o600))
+	require.NoError(t, os.Chmod(bin, 0o700))
+
+	fw := &fileWatcher{
+		daemonHome: home,
+		currentBin: bin,
+		cancel:     make(chan bool),
+	}
+
+	start := time.Now()
+	_, err := fw.statusHeight()
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+}
+
 func TestFileWatcherDBBackend(t *testing.T) {
 	home := t.TempDir()
 	bin := filepath.Join(home, "dummyd")
@@ -103,10 +186,34 @@ func TestFileWatcherDBBackend(t *testing.T) {
 	fw := &fileWatcher{
 		daemonHome: home,
 		currentBin: bin,
+		interval:   time.Hour,
+		cancel:     make(chan bool),
+		ticker:     time.NewTicker(time.Hour),
 	}
+	fw.MonitorUpdate(upgradetypes.Plan{})
+	fw.Stop()
+
 	got, err := fw.dbBackend()
 	require.NoError(t, err)
 	require.Equal(t, dbm.BackendType("pebbledb"), got)
+}
+
+func TestFileWatcherOnlineCheckAbortsWhenStopped(t *testing.T) {
+	upgradeFile := filepath.Join(t.TempDir(), "upgrade-info.json")
+	require.NoError(t, os.WriteFile(upgradeFile, []byte(`{"name":"chain2","height":49}`), 0o600))
+
+	fw := &fileWatcher{
+		filename: upgradeFile,
+		interval: time.Hour,
+		cancel:   make(chan bool),
+		ticker:   time.NewTicker(time.Hour),
+	}
+	fw.MonitorUpdate(upgradetypes.Plan{})
+	fw.Stop()
+
+	require.False(t, fw.checkUpdate(upgradetypes.Plan{}, false))
+	require.False(t, fw.needsUpdate)
+	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
 }
 
 func TestParseDBBackend(t *testing.T) {
