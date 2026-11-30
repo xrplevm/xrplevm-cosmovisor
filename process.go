@@ -485,27 +485,40 @@ func IsSkipUpgradeHeight(args []string, upgradeInfo upgradetypes.Plan) bool {
 	return false
 }
 
-// UpgradeSkipHeights gets all the heights provided when
-// simd start --unsafe-skip-upgrades <height1> <optional_height_2> ... <optional_height_N>
+// UpgradeSkipHeights gets all the heights provided via --unsafe-skip-upgrades
+// (space-separated, =value, comma-separated, or repeated flags).
 func UpgradeSkipHeights(args []string) []int {
-	var heights []int
-	for i, arg := range args {
-		if arg == fmt.Sprintf("--%s", FlagSkipUpgradeHeight) {
-			j := i + 1
-
-			for j < len(args) {
-				tArg := args[j]
-				if strings.HasPrefix(tArg, "-") {
-					break
-				}
-				h, err := strconv.Atoi(tArg)
-				if err == nil {
-					heights = append(heights, h)
-				}
-				j++
+	flag := fmt.Sprintf("--%s", FlagSkipUpgradeHeight)
+	flagPrefix := flag + "="
+	appendHeights := func(heights []int, val string) []int {
+		for _, part := range strings.Split(val, ",") {
+			if h, err := strconv.Atoi(part); err == nil {
+				heights = append(heights, h)
 			}
+		}
+		return heights
+	}
 
+	var heights []int
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
 			break
+		}
+		if val, ok := strings.CutPrefix(arg, flagPrefix); ok {
+			heights = appendHeights(heights, val)
+			continue
+		}
+		if arg != flag {
+			continue
+		}
+		for i+1 < len(args) {
+			nextArg := args[i+1]
+			if strings.HasPrefix(nextArg, "-") {
+				break
+			}
+			heights = appendHeights(heights, nextArg)
+			i++
 		}
 	}
 	return heights

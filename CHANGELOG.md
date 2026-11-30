@@ -46,6 +46,7 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * [#26526](https://github.com/cosmos/cosmos-sdk/pull/26526) Buffer the `cmdDone` and `psChan` channels in `WaitForUpgradeOrExit` so the `cmd.Wait` / `Process.Wait` goroutines do not leak on the upgrade and shutdown-grace-timeout paths.
 * Correct the help of `add-batch-upgrade`: `--upgrade-file` takes a headerless CSV file, not a JSON array, and the batch upgrade file is written to the data directory, not to the upgrade directory.
 * Parse stdout-only TOML-encoded `db_backend` from `<daemon> config get config db_backend` before opening `blockstore.db`.
+* Support `--unsafe-skip-upgrades` with `=`, comma-separated values, and repeated flags.
 
 ## v1.7.1 - 2025-01-12
 
