@@ -14,6 +14,7 @@ import (
 
 	dbm "github.com/cometbft/cometbft-db"
 	"github.com/cometbft/cometbft/store"
+	"github.com/pelletier/go-toml/v2"
 
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 )
@@ -200,11 +201,11 @@ func (fw *fileWatcher) checkHeight() (int64, error) {
 	}
 
 	if fw.IsStop() {
-		result, err := exec.Command(fw.currentBin, "config", "get", "config", "db_backend", "--home", fw.daemonHome).CombinedOutput() //nolint:gosec // we want to execute the config command
+		backend, err := fw.dbBackend()
 		if err != nil {
-			result = []byte("goleveldb") // set default value, old version may not have config command
+			return 0, err
 		}
-		blockStoreDB, err := dbm.NewDB("blockstore", dbm.BackendType(result), filepath.Join(fw.daemonHome, "data"))
+		blockStoreDB, err := dbm.NewDB("blockstore", backend, filepath.Join(fw.daemonHome, "data"))
 		if err != nil {
 			return 0, err
 		}
@@ -238,6 +239,46 @@ func (fw *fileWatcher) checkHeight() (int64, error) {
 	}
 
 	return 0, errors.New("latest block height is empty")
+}
+
+func (fw *fileWatcher) dbBackend() (dbm.BackendType, error) {
+	result, err := exec.Command(fw.currentBin, "config", "get", "config", "db_backend", "--home", fw.daemonHome).Output() //nolint:gosec // we want to execute the config command
+	if err != nil {
+		result = []byte("goleveldb") // set default value, old version may not have config command
+	}
+	backend, err := parseDBBackend(result)
+	if err != nil {
+		return "", fmt.Errorf("parse db_backend output %q: %w", result, err)
+	}
+	return backend, nil
+}
+
+// parseDBBackend extracts the db_backend value from `<daemon> config get config db_backend`.
+// Newer SDK versions print it TOML-quoted (e.g. "goleveldb"\n); older ones may print it bare.
+func parseDBBackend(out []byte) (dbm.BackendType, error) {
+	value := strings.TrimSpace(string(out))
+	if value == "" {
+		return "", errors.New("empty db_backend value")
+	}
+	if strings.ContainsAny(value, "\r\n") {
+		return "", errors.New("db_backend output spans multiple lines")
+	}
+	if value[0] == '"' || value[0] == '\'' {
+		var doc struct {
+			V string `toml:"v"`
+		}
+		if err := toml.Unmarshal([]byte("v = "+value), &doc); err != nil {
+			return "", fmt.Errorf("decode quoted db_backend value: %w", err)
+		}
+		value = doc.V
+	}
+	if value == "" {
+		return "", errors.New("empty db_backend value")
+	}
+	if strings.ContainsAny(value, "\r\n") {
+		return "", errors.New("db_backend output spans multiple lines")
+	}
+	return dbm.BackendType(value), nil
 }
 
 func parseUpgradeInfoFile(filename string, disableRecase bool) (upgradetypes.Plan, error) {

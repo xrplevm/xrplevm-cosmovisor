@@ -1,9 +1,11 @@
 package cosmovisor
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
+	dbm "github.com/cometbft/cometbft-db"
 	"github.com/stretchr/testify/require"
 
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
@@ -87,6 +89,53 @@ func TestParseUpgradeInfoFile(t *testing.T) {
 				require.NoError(err)
 				require.Equal(tc.expectUpgrade, ui)
 			}
+		})
+	}
+}
+
+func TestFileWatcherDBBackend(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "dummyd")
+	script := "#!/bin/sh\necho 'WARN deprecated flag' >&2\necho '\"pebbledb\"'\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(bin, 0o700))
+
+	fw := &fileWatcher{
+		daemonHome: home,
+		currentBin: bin,
+	}
+	got, err := fw.dbBackend()
+	require.NoError(t, err)
+	require.Equal(t, dbm.BackendType("pebbledb"), got)
+}
+
+func TestParseDBBackend(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		expect    dbm.BackendType
+		expectErr string
+	}{
+		{name: "quoted with newline", input: "\"goleveldb\"\n", expect: "goleveldb"},
+		{name: "literal string", input: "'pebbledb'\n", expect: "pebbledb"},
+		{name: "bare", input: "goleveldb\n", expect: "goleveldb"},
+		{name: "surrounding whitespace", input: "  \"rocksdb\"  \r\n", expect: "rocksdb"},
+		{name: "empty", input: "", expectErr: "empty db_backend value"},
+		{name: "empty quoted", input: "\"\"\n", expectErr: "empty db_backend value"},
+		{name: "extra output line", input: "\"goleveldb\"\nWARN extra line\n", expectErr: "db_backend output spans multiple lines"},
+		{name: "unterminated quote", input: "\"goleveldb", expectErr: "decode quoted db_backend value"},
+		{name: "invalid TOML escape", input: `"go\qleveldb"`, expectErr: "decode quoted db_backend value"},
+		{name: "escaped newline", input: "\"go\\nleveldb\"", expectErr: "db_backend output spans multiple lines"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseDBBackend([]byte(tc.input))
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expect, got)
 		})
 	}
 }
