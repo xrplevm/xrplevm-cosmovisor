@@ -417,9 +417,7 @@ func (l Launcher) doCustomPreUpgrade() error {
 	return nil
 }
 
-// doPreUpgrade runs the pre-upgrade command defined by the application and handles respective error codes.
-// cfg contains the cosmovisor config from env var.
-// doPreUpgrade runs the new APP binary in order to process the upgrade (post-upgrade for cosmovisor).
+// doPreUpgrade runs the upgrade binary's pre-upgrade command and handles its exit codes.
 func (l *Launcher) doPreUpgrade() error {
 	counter := 0
 	for {
@@ -436,13 +434,13 @@ func (l *Launcher) doPreUpgrade() error {
 				case 1:
 					l.logger.Info("pre-upgrade command does not exist. continuing the upgrade.")
 					return nil
-				case 30:
-					return fmt.Errorf("pre-upgrade command failed : %w", err)
 				case 31:
 					l.logger.Error("pre-upgrade command failed. retrying", "error", err, "attempt", counter)
 					continue
 				}
 			}
+
+			return fmt.Errorf("pre-upgrade command failed : %w", err)
 		}
 
 		l.logger.Info("pre-upgrade successful. continuing the upgrade.")

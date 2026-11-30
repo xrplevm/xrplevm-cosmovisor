@@ -91,6 +91,35 @@ func TestLaunchProcess(t *testing.T) {
 	require.Equal(t, rPath, currentBin)
 }
 
+func TestLaunchProcessPreUpgradeExitCode(t *testing.T) {
+	for code, expectUpgrade := range map[int]bool{0: true, 1: true, 2: false, 30: false} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			cfg := prepareConfig(
+				t,
+				fmt.Sprintf("%s/%s", workDir, "testdata/validate"),
+				cosmovisor.Config{
+					Name:             "dummyd",
+					PollInterval:     15,
+					UnsafeSkipBackup: true,
+				},
+			)
+			require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), fmt.Appendf(nil, "#!/bin/sh\nexit %d\n", code), 0o600))
+
+			launcher, err := cosmovisor.NewLauncher(log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor"), cfg)
+			require.NoError(t, err)
+
+			stdin, _ := os.Open(os.DevNull)
+			doUpgrade, err := launcher.Run([]string{"foo", "bar", "1234", cfg.UpgradeInfoFilePath()}, stdin, newBuffer(), newBuffer())
+			require.Equal(t, expectUpgrade, doUpgrade)
+			if expectUpgrade {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "pre-upgrade command failed")
+			}
+		})
+	}
+}
+
 func TestLaunchProcessSkipUpgradeHeight(t *testing.T) {
 	cfg := prepareConfig(
 		t,

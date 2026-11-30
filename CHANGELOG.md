@@ -48,6 +48,7 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * Parse stdout-only TOML-encoded `db_backend` from `<daemon> config get config db_backend` before opening `blockstore.db`.
 * Support `--unsafe-skip-upgrades` with `=`, comma-separated values, and repeated flags.
 * Leave the app running when the height of the upgrade plan in `upgrade-info.json` is given in `--unsafe-skip-upgrades`. Before, a restart with this flag after a halt at that height stopped the app again and exited with code 0.
+* Fail the upgrade when the `pre-upgrade` command of the application cannot be run or ends with an exit code other than `0`, `1` or `31`. Before, such a result was logged as `pre-upgrade successful` and the upgrade continued.
 
 ## v1.7.1 - 2025-01-12
 
