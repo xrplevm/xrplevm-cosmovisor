@@ -29,7 +29,7 @@ You can provide upgrades in two ways:
    a. upgrade-name: A unique identifier for the upgrade
    b. path-to-exec: The file path to the upgrade's executable binary
    c. upgrade-height: The block height at which the upgrade should occur
-   This creates a batch upgrade JSON file with the upgrade-info objects in the upgrade directory.
+   This creates a batch upgrade JSON file with the upgrade-info objects in the data directory.
 
 Note: You must provide either --upgrade-file or --upgrade-list.`,
 		Example: `cosmovisor add-batch-upgrade --upgrade-list upgrade_v2:/path/to/v2/binary:1000000,upgrade_v3:/path/to/v3/binary:2000000
@@ -40,7 +40,7 @@ cosmovisor add-batch-upgrade --upgrade-file /path/to/batch_upgrade.csv`,
 		RunE:         addBatchUpgrade,
 	}
 
-	cmd.Flags().String("upgrade-file", "", "Path to a batch upgrade file which is a JSON array of upgrade-info objects")
+	cmd.Flags().String("upgrade-file", "", "Path to a headerless CSV batch upgrade file with lines in the format 'name,path/to/binary,height'")
 	cmd.Flags().StringSlice("upgrade-list", []string{}, "List of comma-separated upgrades in the format 'name:path/to/binary:height'")
 	cmd.MarkFlagsMutuallyExclusive("upgrade-file", "upgrade-list")
 
