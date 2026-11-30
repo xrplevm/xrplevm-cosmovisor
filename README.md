@@ -178,6 +178,7 @@ The following heuristic is applied to detect the upgrade:
 * If neither `cosmovisor/current/upgrade-info.json` nor `data/upgrade-info.json` exist, then `cosmovisor` will wait for `data/upgrade-info.json` file to trigger an upgrade.
 * If `cosmovisor/current/upgrade-info.json` doesn't exist but `data/upgrade-info.json` exists, then `cosmovisor` assumes that whatever is in `data/upgrade-info.json` is a valid upgrade request. In this case `cosmovisor` tries immediately to make an upgrade according to the `name` attribute in `data/upgrade-info.json`.
 * Otherwise, `cosmovisor` waits for changes in `upgrade-info.json`. As soon as a new upgrade name is recorded in the file, `cosmovisor` will trigger an upgrade mechanism.
+* If the height in `data/upgrade-info.json` is given to the app with `--unsafe-skip-upgrades`, `cosmovisor` leaves the app running. The file stays on disk after the skip. If you start the node later without the flag, `cosmovisor` tries the skipped upgrade. Before you start without the flag, stop the node and read `data/upgrade-info.json`. Remove it only if it still has the name and the height of the skipped plan: a batch upgrade or `add-upgrade` can replace it with a different plan.
 
 When the upgrade mechanism is triggered, `cosmovisor` will:
 

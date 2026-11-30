@@ -91,6 +91,31 @@ func TestLaunchProcess(t *testing.T) {
 	require.Equal(t, rPath, currentBin)
 }
 
+func TestLaunchProcessSkipUpgradeHeight(t *testing.T) {
+	cfg := prepareConfig(
+		t,
+		fmt.Sprintf("%s/%s", workDir, "testdata/validate"),
+		cosmovisor.Config{
+			Name:             "dummyd",
+			PollInterval:     15,
+			UnsafeSkipBackup: true,
+		},
+	)
+
+	launcher, err := cosmovisor.NewLauncher(log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor"), cfg)
+	require.NoError(t, err)
+
+	stdin, _ := os.Open(os.DevNull)
+	stdout := newBuffer()
+	args := []string{"--unsafe-skip-upgrades", "49", "1234", cfg.UpgradeInfoFilePath()}
+	doUpgrade, err := launcher.Run(args, stdin, stdout, newBuffer())
+	require.NoError(t, err)
+	require.False(t, doUpgrade)
+	require.Contains(t, stdout.String(), "Never should be printed!!!")
+
+	requireCurrentBin(t, cfg, cfg.GenesisBin())
+}
+
 // TestPlanDisableRecase will test upgrades without lower case plan names
 func TestPlanDisableRecase(t *testing.T) {
 	// binaries from testdata/validate directory
@@ -493,52 +518,53 @@ func TestSkipUpgrade(t *testing.T) {
 		args:        []string{"appb", "start", "--unsafe-skip-upgrades", "10", "20", "--abcd", "34"},
 		upgradeInfo: upgradetypes.Plan{Name: "upgrade1", Info: "some info", Height: 34},
 		expectRes:   false,
+	}, {
+		args:        []string{"appb", "start", "--unsafe-skip-upgrades=20"},
+		upgradeInfo: upgradetypes.Plan{Name: "upgrade1", Info: "some info", Height: 20},
+		expectRes:   true,
+	}, {
+		args:        []string{"appb", "start", "--unsafe-skip-upgrades", "10,20"},
+		upgradeInfo: upgradetypes.Plan{Name: "upgrade1", Info: "some info", Height: 20},
+		expectRes:   true,
+	}, {
+		args:        []string{"appb", "start", "--unsafe-skip-upgrades", "10", "--unsafe-skip-upgrades", "20"},
+		upgradeInfo: upgradetypes.Plan{Name: "upgrade1", Info: "some info", Height: 20},
+		expectRes:   true,
 	}}
 
 	for i := range cases {
 		tc := cases[i]
 		require := require.New(t)
 		h := cosmovisor.IsSkipUpgradeHeight(tc.args, tc.upgradeInfo)
-		require.Equal(h, tc.expectRes)
+		require.Equal(tc.expectRes, h)
 	}
 }
 
-// TestUpgradeSkipHeights tests if correct skip upgrade heights are identified from the cli args
 func TestUpgradeSkipHeights(t *testing.T) {
 	cases := []struct {
-		args      []string
-		expectRes []int
-	}{{
-		args:      []string{},
-		expectRes: nil,
-	}, {
-		args:      []string{"appb", "start"},
-		expectRes: nil,
-	}, {
-		args:      []string{"appb", "start", "--unsafe-skip-upgrades"},
-		expectRes: nil,
-	}, {
-		args:      []string{"appb", "start", "--unsafe-skip-upgrades", "--abcd"},
-		expectRes: nil,
-	}, {
-		args:      []string{"appb", "start", "--unsafe-skip-upgrades", "10", "--abcd"},
-		expectRes: []int{10},
-	}, {
-		args:      []string{"appb", "start", "--unsafe-skip-upgrades", "10", "20", "--abcd"},
-		expectRes: []int{10, 20},
-	}, {
-		args:      []string{"appb", "start", "--unsafe-skip-upgrades", "10", "20", "--abcd", "34"},
-		expectRes: []int{10, 20},
-	}, {
-		args:      []string{"appb", "start", "--unsafe-skip-upgrades", "10", "as", "20", "--abcd"},
-		expectRes: []int{10, 20},
-	}}
+		name string
+		args []string
+		want []int
+	}{
+		{name: "no arguments", args: []string{}},
+		{name: "no skip flag", args: []string{"appb", "start"}},
+		{name: "skip flag without a value", args: []string{"appb", "start", "--unsafe-skip-upgrades"}},
+		{name: "next flag is not a value", args: []string{"appb", "start", "--unsafe-skip-upgrades", "--abcd"}},
+		{name: "one value", args: []string{"appb", "start", "--unsafe-skip-upgrades", "10", "--abcd"}, want: []int{10}},
+		{name: "space-separated values", args: []string{"appb", "start", "--unsafe-skip-upgrades", "10", "20", "--abcd"}, want: []int{10, 20}},
+		{name: "value after another flag is ignored", args: []string{"appb", "start", "--unsafe-skip-upgrades", "10", "20", "--abcd", "34"}, want: []int{10, 20}},
+		{name: "invalid value before a valid value", args: []string{"appb", "start", "--unsafe-skip-upgrades", "10", "as", "20", "--abcd"}, want: []int{10, 20}},
+		{name: "one value after equals", args: []string{"appb", "start", "--unsafe-skip-upgrades=10"}, want: []int{10}},
+		{name: "comma-separated values after equals", args: []string{"appb", "start", "--unsafe-skip-upgrades=10,20"}, want: []int{10, 20}},
+		{name: "comma-separated values", args: []string{"appb", "start", "--unsafe-skip-upgrades", "10,20", "--abcd"}, want: []int{10, 20}},
+		{name: "repeated skip flag", args: []string{"appb", "start", "--unsafe-skip-upgrades", "10", "--unsafe-skip-upgrades", "20"}, want: []int{10, 20}},
+		{name: "skip flag after end of options is ignored", args: []string{"appb", "start", "--unsafe-skip-upgrades=10", "--", "--unsafe-skip-upgrades=20"}, want: []int{10}},
+	}
 
-	for i := range cases {
-		tc := cases[i]
-		require := require.New(t)
-		h := cosmovisor.UpgradeSkipHeights(tc.args)
-		require.Equal(h, tc.expectRes)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, cosmovisor.UpgradeSkipHeights(tc.args))
+		})
 	}
 }
 

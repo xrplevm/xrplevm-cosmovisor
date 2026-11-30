@@ -44,6 +44,11 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 * [#23683](https://github.com/cosmos/cosmos-sdk/pull/23683) Replace `SigInt` with `SigTerm` to gracefully shutdown the process.
 * [#26526](https://github.com/cosmos/cosmos-sdk/pull/26526) Buffer the `cmdDone` and `psChan` channels in `WaitForUpgradeOrExit` so the `cmd.Wait` / `Process.Wait` goroutines do not leak on the upgrade and shutdown-grace-timeout paths.
+* Parse stdout-only TOML-encoded `db_backend` from `<daemon> config get config db_backend` before opening `blockstore.db`.
+* Support `--unsafe-skip-upgrades` with `=`, comma-separated values, and repeated flags.
+* Leave the app running when the height of the upgrade plan in `upgrade-info.json` is given in `--unsafe-skip-upgrades`. Before, a restart with this flag after a halt at that height stopped the app again and exited with code 0.
+* Refresh the watcher's current binary across upgrades and wait for killed app processes to exit before starting upgrade steps.
+* Avoid panicking on partial `upgrade-info.json` writes, fix the empty-file retry loop, and ignore stderr in `<daemon> status`.
 
 ## v1.7.1 - 2025-01-12
 
