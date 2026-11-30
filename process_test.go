@@ -91,6 +91,31 @@ func TestLaunchProcess(t *testing.T) {
 	require.Equal(t, rPath, currentBin)
 }
 
+func TestLaunchProcessSkipUpgradeHeight(t *testing.T) {
+	cfg := prepareConfig(
+		t,
+		fmt.Sprintf("%s/%s", workDir, "testdata/validate"),
+		cosmovisor.Config{
+			Name:             "dummyd",
+			PollInterval:     15,
+			UnsafeSkipBackup: true,
+		},
+	)
+
+	launcher, err := cosmovisor.NewLauncher(log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor"), cfg)
+	require.NoError(t, err)
+
+	stdin, _ := os.Open(os.DevNull)
+	stdout := newBuffer()
+	args := []string{"--unsafe-skip-upgrades", "49", "1234", cfg.UpgradeInfoFilePath()}
+	doUpgrade, err := launcher.Run(args, stdin, stdout, newBuffer())
+	require.NoError(t, err)
+	require.False(t, doUpgrade)
+	require.Contains(t, stdout.String(), "Never should be printed!!!")
+
+	requireCurrentBin(t, cfg, cfg.GenesisBin())
+}
+
 // TestPlanDisableRecase will test upgrades without lower case plan names
 func TestPlanDisableRecase(t *testing.T) {
 	// binaries from testdata/validate directory

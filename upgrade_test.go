@@ -265,6 +265,15 @@ func copyTestData(t *testing.T, testData string) string {
 	return tmpdir
 }
 
+func requireCurrentBin(t *testing.T, cfg *cosmovisor.Config, expectedBin string) {
+	t.Helper()
+	currentBin, err := cfg.CurrentBin()
+	require.NoError(t, err)
+	rPath, err := filepath.EvalSymlinks(expectedBin)
+	require.NoError(t, err)
+	require.Equal(t, rPath, currentBin)
+}
+
 func prepareConfig(t *testing.T, testData string, config cosmovisor.Config) *cosmovisor.Config {
 	t.Helper()
 

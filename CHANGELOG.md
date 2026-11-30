@@ -47,6 +47,7 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * Correct the help of `add-batch-upgrade`: `--upgrade-file` takes a headerless CSV file, not a JSON array, and the batch upgrade file is written to the data directory, not to the upgrade directory.
 * Parse stdout-only TOML-encoded `db_backend` from `<daemon> config get config db_backend` before opening `blockstore.db`.
 * Support `--unsafe-skip-upgrades` with `=`, comma-separated values, and repeated flags.
+* Leave the app running when the height of the upgrade plan in `upgrade-info.json` is given in `--unsafe-skip-upgrades`. Before, a restart with this flag after a halt at that height stopped the app again and exited with code 0.
 
 ## v1.7.1 - 2025-01-12
 

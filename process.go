@@ -224,36 +224,30 @@ func (l Launcher) Run(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 		}
 	}()
 
+	l.fw.appArgs = args
 	if needsUpdate, err := l.WaitForUpgradeOrExit(cmd); err != nil || !needsUpdate {
 		return false, err
 	}
 
-	if !IsSkipUpgradeHeight(args, l.fw.currentInfo) {
-		l.cfg.WaitRestartDelay()
+	l.cfg.WaitRestartDelay()
 
-		if err := l.doBackup(); err != nil {
-			return false, err
-		}
-
-		if err := l.doCustomPreUpgrade(); err != nil {
-			return false, err
-		}
-
-		if err := UpgradeBinary(l.logger, l.cfg, l.fw.currentInfo); err != nil {
-			return false, err
-		}
-
-		if err = l.doPreUpgrade(); err != nil {
-			return false, err
-		}
-
-		return true, nil
+	if err := l.doBackup(); err != nil {
+		return false, err
 	}
 
-	cancel()
-	wg.Wait()
+	if err := l.doCustomPreUpgrade(); err != nil {
+		return false, err
+	}
 
-	return false, nil
+	if err := UpgradeBinary(l.logger, l.cfg, l.fw.currentInfo); err != nil {
+		return false, err
+	}
+
+	if err = l.doPreUpgrade(); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // WaitForUpgradeOrExit checks upgrade plan file created by the app.
@@ -473,8 +467,9 @@ func (l *Launcher) executePreUpgradeCmd() error {
 	return nil
 }
 
-// IsSkipUpgradeHeight checks if the pre-upgrade script must be run.
-// If the height in the upgrade plan matches any of the heights provided in --unsafe-skip-upgrades, the script is not run.
+// IsSkipUpgradeHeight checks if the upgrade plan must be ignored.
+// If the height in the upgrade plan matches any of the heights provided in --unsafe-skip-upgrades, the app skips
+// the upgrade and cosmovisor leaves the app running.
 func IsSkipUpgradeHeight(args []string, upgradeInfo upgradetypes.Plan) bool {
 	skipUpgradeHeights := UpgradeSkipHeights(args)
 	for _, h := range skipUpgradeHeights {

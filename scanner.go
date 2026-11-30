@@ -29,6 +29,7 @@ type fileWatcher struct {
 	currentBin  string
 	currentInfo upgradetypes.Plan
 	lastModTime time.Time
+	appArgs     []string
 	cancel      chan bool
 	ticker      *time.Ticker
 
@@ -161,6 +162,11 @@ func (fw *fileWatcher) CheckUpdate(currentUpgrade upgradetypes.Plan) bool {
 	info, err := parseUpgradeInfoFile(fw.filename, fw.disableRecase)
 	if err != nil {
 		panic(fmt.Errorf("failed to parse upgrade info file: %w", err))
+	}
+
+	if IsSkipUpgradeHeight(fw.appArgs, info) {
+		fw.lastModTime = stat.ModTime()
+		return false
 	}
 
 	// file exist but too early in height
