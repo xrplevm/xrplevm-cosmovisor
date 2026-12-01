@@ -18,7 +18,6 @@ import (
 
 	"cosmossdk.io/log/v2"
 
-	"github.com/cosmos/cosmos-sdk/x/upgrade/plan"
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 )
 
@@ -95,6 +94,15 @@ func (cfg *Config) GenesisBin() string {
 // UpgradeBin is the path to the binary for the named upgrade
 func (cfg *Config) UpgradeBin(upgradeName string) string {
 	return filepath.Join(cfg.UpgradeDir(upgradeName), "bin", cfg.Name)
+}
+
+// UpgradeName returns the name that cosmovisor uses for the named upgrade: lower case,
+// or the name as given if disableRecase is true.
+func UpgradeName(upgradeName string, disableRecase bool) string {
+	if disableRecase {
+		return upgradeName
+	}
+	return strings.ToLower(upgradeName)
 }
 
 // UpgradeDir is the directory named upgrade
@@ -421,7 +429,7 @@ func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) error {
 	// ensure named upgrade exists
 	bin := cfg.UpgradeBin(u.Name)
 
-	if err := plan.EnsureBinary(bin); err != nil {
+	if err := ensureUsableBinary(bin); err != nil {
 		return err
 	}
 

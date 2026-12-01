@@ -358,9 +358,7 @@ func parseUpgradeInfoFile(filename string, disableRecase bool) (upgradetypes.Pla
 	}
 
 	// normalize name to prevent operator error in upgrade name case sensitivity errors.
-	if !disableRecase {
-		upgradePlan.Name = strings.ToLower(upgradePlan.Name)
-	}
+	upgradePlan.Name = UpgradeName(upgradePlan.Name, disableRecase)
 
 	return upgradePlan, nil
 }
