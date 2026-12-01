@@ -401,7 +401,10 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 	if ctx.Err() != nil {
 		return false, nil
 	}
-	if err := UpgradeBinary(l.logger, l.cfg, l.fw.currentInfo); err != nil {
+	if err := upgradeBinaryContext(ctx, l.logger, l.cfg, l.fw.currentInfo); err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
 		return false, err
 	}
 

@@ -54,6 +54,7 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * Register Viper defaults for all config keys in `GetConfigFromFile` so minimal `config.toml` files do not panic on a zero poll interval, reject negative durations, and honor environment overrides.
 * Atomically write `upgrade-info.json` (including in `BatchUpgradeWatcher` and `add-upgrade`) and `add-upgrade` binaries with fsync before atomically swapping the `current` symlink, preventing symlink loss or dangling-link failures on crashes and restarts.
 * Unify `SIGTERM`/`SIGQUIT` handling under one process-wide context across app runs, relaunches, `BatchUpgradeWatcher`, atomic unique same-day data backups (with mid-file cancellation and stale temp cleanup), `DAEMON_RESTART_DELAY`, and pre-upgrade child processes.
+* Stage upgrade downloads for `run` and `prepare-upgrade` in unique `upgrades/%download-*` directories using a single-pass, context-aware, timeout-bounded downloader that enforces `DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM` on selected binary URLs, enables `.netrc` safely when present, avoids double-downloading archives, disables keep-alive pooling across retries, and checks for non-empty binaries.
 
 ## v1.7.1 - 2025-01-12
 
