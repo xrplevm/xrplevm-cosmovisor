@@ -48,10 +48,12 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * Parse stdout-only TOML-encoded `db_backend` from `<daemon> config get config db_backend` before opening `blockstore.db`.
 * Support `--unsafe-skip-upgrades` with `=`, comma-separated values, and repeated flags.
 * Leave the app running when the height of the upgrade plan in `upgrade-info.json` is given in `--unsafe-skip-upgrades`. Before, a restart with this flag after a halt at that height stopped the app again and exited with code 0.
+* Fail the upgrade when the `pre-upgrade` command of the application cannot be run or ends with an exit code other than `0`, `1` or `31`. Before, such a result was logged as `pre-upgrade successful` and the upgrade continued.
 * Refresh the watcher's current binary across upgrades and wait for killed app processes to exit before starting upgrade steps.
 * Avoid panicking on partial `upgrade-info.json` writes, fix the empty-file retry loop, and ignore stderr in `<daemon> status`.
 * Register Viper defaults for all config keys in `GetConfigFromFile` so minimal `config.toml` files do not panic on a zero poll interval, reject negative durations, and honor environment overrides.
 * Atomically write `upgrade-info.json` (including in `BatchUpgradeWatcher` and `add-upgrade`) and `add-upgrade` binaries with fsync before atomically swapping the `current` symlink, preventing symlink loss or dangling-link failures on crashes and restarts.
+* Unify `SIGTERM`/`SIGQUIT` handling under one process-wide context across app runs, relaunches, `BatchUpgradeWatcher`, atomic unique same-day data backups (with mid-file cancellation and stale temp cleanup), `DAEMON_RESTART_DELAY`, and pre-upgrade child processes.
 
 ## v1.7.1 - 2025-01-12
 
