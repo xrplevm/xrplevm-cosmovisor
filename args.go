@@ -185,6 +185,24 @@ func GetConfigFromFile(filePath string) (*Config, error) {
 	// load the env variables
 	// if the env variable is set, it will override the value provided by the config
 	v.AutomaticEnv()
+	// viper reads env overrides only for known keys, so register defaults for every config key.
+	v.SetDefault(EnvHome, "")
+	v.SetDefault(EnvName, "")
+	v.SetDefault(EnvDownloadBin, false)
+	v.SetDefault(EnvDownloadMustHaveChecksum, false)
+	v.SetDefault(EnvRestartUpgrade, true)
+	v.SetDefault(EnvRestartDelay, time.Duration(0))
+	v.SetDefault(EnvShutdownGrace, time.Duration(0))
+	v.SetDefault(EnvInterval, 300*time.Millisecond)
+	v.SetDefault(EnvSkipBackup, false)
+	v.SetDefault(EnvDataBackupPath, "")
+	v.SetDefault(EnvPreupgradeMaxRetries, 0)
+	v.SetDefault(EnvGRPCAddress, "localhost:9090")
+	v.SetDefault(EnvDisableLogs, false)
+	v.SetDefault(EnvColorLogs, true)
+	v.SetDefault(EnvTimeFormatLogs, "kitchen")
+	v.SetDefault(EnvCustomPreupgrade, "")
+	v.SetDefault(EnvDisableRecase, false)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
@@ -194,12 +212,24 @@ func GetConfigFromFile(filePath string) (*Config, error) {
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal configuration: %w", err)
 	}
+	if cfg.DataBackupPath == "" {
+		cfg.DataBackupPath = cfg.Home
+	}
 
 	var (
 		err  error
 		errs []error
 	)
 
+	if cfg.PollInterval <= 0 {
+		errs = append(errs, fmt.Errorf("invalid: %s: must be greater than 0", EnvInterval))
+	}
+	if cfg.RestartDelay < 0 {
+		errs = append(errs, fmt.Errorf("invalid: %s: must not be negative", EnvRestartDelay))
+	}
+	if cfg.ShutdownGrace < 0 {
+		errs = append(errs, fmt.Errorf("invalid: %s: must not be negative", EnvShutdownGrace))
+	}
 	if cfg.TimeFormatLogs, err = getTimeFormatOption(cfg.TimeFormatLogs); err != nil {
 		errs = append(errs, err)
 	}

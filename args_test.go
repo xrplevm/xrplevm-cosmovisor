@@ -817,6 +817,14 @@ func (s *argsTestSuite) TestConfigFromFile() {
 	home := s.setUpDir()
 	// create a config file
 	cfgFilePath := s.setupConfig(home)
+	minimalCfgPath := filepath.Join(home, rootName, "minimal.toml")
+	s.Require().NoError(os.WriteFile(minimalCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\n", home), 0o600))
+	zeroPollCfgPath := filepath.Join(home, rootName, "zeropoll.toml")
+	s.Require().NoError(os.WriteFile(zeroPollCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\ndaemon_poll_interval = \"0s\"\n", home), 0o600))
+	negRestartCfgPath := filepath.Join(home, rootName, "negrestart.toml")
+	s.Require().NoError(os.WriteFile(negRestartCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\ndaemon_restart_delay = \"-1s\"\n", home), 0o600))
+	negGraceCfgPath := filepath.Join(home, rootName, "neggrace.toml")
+	s.Require().NoError(os.WriteFile(negGraceCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\ndaemon_shutdown_grace = \"-1s\"\n", home), 0o600))
 
 	testCases := []struct {
 		name          string
@@ -848,6 +856,42 @@ func (s *argsTestSuite) TestConfigFromFile() {
 			},
 		},
 		{
+			name: "minimal config uses defaults and honors env overrides for omitted keys",
+			expectedCfg: func() *Config {
+				return newConfig(home, "test", true, false, true, 0, false, home, 300, 0, "localhost:9090", false, true, time.Kitchen, "", false, 0)
+			},
+			filePath:      minimalCfgPath,
+			expectedError: "",
+			malleate: func() {
+				s.clearEnv()
+				os.Setenv(EnvDownloadBin, "true")
+			},
+		},
+		{
+			name:          "zero poll interval in config file is rejected",
+			filePath:      zeroPollCfgPath,
+			expectedError: "DAEMON_POLL_INTERVAL",
+			malleate: func() {
+				s.clearEnv()
+			},
+		},
+		{
+			name:          "negative restart delay in config file is rejected",
+			filePath:      negRestartCfgPath,
+			expectedError: "DAEMON_RESTART_DELAY",
+			malleate: func() {
+				s.clearEnv()
+			},
+		},
+		{
+			name:          "negative shutdown grace in config file is rejected",
+			filePath:      negGraceCfgPath,
+			expectedError: "DAEMON_SHUTDOWN_GRACE",
+			malleate: func() {
+				s.clearEnv()
+			},
+		},
+		{
 			name: "empty config file path will load config from ENV variables",
 			expectedCfg: func() *Config {
 				return newConfig(home, "test", true, true, true, 406, false, home, 8, 0, "localhost:9090", false, true, time.Kitchen, "", true, 10000000000)
@@ -865,7 +909,7 @@ func (s *argsTestSuite) TestConfigFromFile() {
 			tc.malleate()
 			actualCfg, err := GetConfigFromFile(tc.filePath)
 			if tc.expectedError != "" {
-				s.Require().NoError(err)
+				s.Require().Error(err)
 				s.Require().Contains(err.Error(), tc.expectedError)
 				return
 			}

@@ -51,6 +51,7 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * Fail the upgrade when the `pre-upgrade` command of the application cannot be run or ends with an exit code other than `0`, `1` or `31`. Before, such a result was logged as `pre-upgrade successful` and the upgrade continued.
 * Refresh the watcher's current binary across upgrades and wait for killed app processes to exit before starting upgrade steps.
 * Avoid panicking on partial `upgrade-info.json` writes, fix the empty-file retry loop, and ignore stderr in `<daemon> status`.
+* Register Viper defaults for all config keys in `GetConfigFromFile` so minimal `config.toml` files do not panic on a zero poll interval, reject negative durations, and honor environment overrides.
 
 ## v1.7.1 - 2025-01-12
 
