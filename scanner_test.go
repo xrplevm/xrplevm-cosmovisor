@@ -250,6 +250,29 @@ func TestParseDBBackend(t *testing.T) {
 	}
 }
 
+func TestFileWatcherPartialUpgradeInfoDoesNotPanic(t *testing.T) {
+	upgradeFile := filepath.Join(t.TempDir(), "upgrade-info.json")
+	require.NoError(t, os.WriteFile(upgradeFile, []byte(`{"name":"chain2"`), 0o600))
+
+	fw := &fileWatcher{
+		filename: upgradeFile,
+		interval: time.Millisecond,
+		cancel:   make(chan bool),
+		ticker:   time.NewTicker(time.Millisecond),
+	}
+	defer fw.ticker.Stop()
+
+	require.NotPanics(t, func() {
+		require.False(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	})
+
+	require.NoError(t, os.WriteFile(upgradeFile, []byte(`{"name":"chain2","height":49}`), 0o600))
+	future := time.Now().Add(time.Second)
+	require.NoError(t, os.Chtimes(upgradeFile, future, future))
+	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	require.Equal(t, "chain2", fw.currentInfo.Name)
+}
+
 func TestWaitForUpgradeOrExitAwaitsKilledProcess(t *testing.T) {
 	home := t.TempDir()
 	genBin := filepath.Join(home, "cosmovisor", "genesis", "bin", "dummyd")
@@ -279,6 +302,23 @@ func TestWaitForUpgradeOrExitAwaitsKilledProcess(t *testing.T) {
 	require.True(t, needsUpdate)
 	require.NotNil(t, cmd.ProcessState, "WaitForUpgradeOrExit must wait for killed child to exit")
 	require.True(t, launcher.fw.IsStop(), "fileWatcher must be stopped after upgrade trigger")
+}
+
+func TestFileWatcherStatusIgnoresStderr(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "dummyd")
+	script := "#!/bin/sh\necho 'WARN deprecated flag' >&2\necho '{\"sync_info\":{\"latest_block_height\":\"42\"}}'\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(bin, 0o700))
+
+	fw := &fileWatcher{
+		daemonHome: home,
+		currentBin: bin,
+		cancel:     make(chan bool),
+	}
+	height, err := fw.statusHeight()
+	require.NoError(t, err)
+	require.Equal(t, int64(42), height)
 }
 
 func TestLauncherRefreshesWatcherCurrentBinAfterUpgrade(t *testing.T) {

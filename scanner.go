@@ -154,11 +154,7 @@ func (fw *fileWatcher) checkUpdate(currentUpgrade upgradetypes.Plan, offline boo
 
 	stat, err := os.Stat(fw.filename)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false
-		} else {
-			panic(fmt.Errorf("failed to stat upgrade info file: %w", err))
-		}
+		return false
 	}
 
 	// check https://github.com/cosmos/cosmos-sdk/issues/21086
@@ -171,13 +167,9 @@ func (fw *fileWatcher) checkUpdate(currentUpgrade upgradetypes.Plan, offline boo
 			time.Sleep(2 * time.Millisecond)
 			stat, err = os.Stat(fw.filename)
 			if err != nil {
-				if os.IsNotExist(err) {
-					return false
-				} else {
-					panic(fmt.Errorf("failed to stat upgrade info file: %w", err))
-				}
+				return false
 			}
-			if stat.Size() == 0 {
+			if stat.Size() > 0 {
 				break
 			}
 		}
@@ -193,7 +185,7 @@ func (fw *fileWatcher) checkUpdate(currentUpgrade upgradetypes.Plan, offline boo
 
 	info, err := parseUpgradeInfoFile(fw.filename, fw.disableRecase)
 	if err != nil {
-		panic(fmt.Errorf("failed to parse upgrade info file: %w", err))
+		return false
 	}
 
 	if IsSkipUpgradeHeight(fw.appArgs, info) {
@@ -272,7 +264,7 @@ func (fw *fileWatcher) statusHeight() (int64, error) {
 
 	cmd := exec.CommandContext(ctx, fw.currentBin, "status", "--home", fw.daemonHome) //nolint:gosec // we want to execute the status command
 	cmd.WaitDelay = time.Second
-	result, err := cmd.CombinedOutput()
+	result, err := cmd.Output()
 	if err != nil {
 		return 0, err
 	}
