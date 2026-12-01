@@ -1,0 +1,18 @@
+#!/bin/sh
+
+echo Genesis autod. Args: $@
+sleep 0.1
+echo 'ERROR: UPGRADE "chain2" NEEDED at height: 49: {}'
+
+# create upgrade info
+# $1 is the upgrade info file, $2 is the URL of the chain2 binary
+cat > "$1" <<EOL
+{
+	"name": "chain2",
+	"height": 49,
+	"info": "{\"binaries\":{\"any\": \"$2\"}}"
+}
+EOL
+
+sleep 0.1
+exit 1

@@ -36,6 +36,10 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 ## [Unreleased]
 
+### Features
+
+* Add `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` (`0` or `>= 1s`) to keep `cosmovisor` waiting and retrying until the upgrade binary is published or placed on disk.
+
 ### Improvements
 
 * [#23720](https://github.com/cosmos/cosmos-sdk/pull/23720) Get block height from db after node execution fails
@@ -56,6 +60,7 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * Unify `SIGTERM`/`SIGQUIT` handling under one process-wide context across app runs, relaunches, `BatchUpgradeWatcher`, atomic unique same-day data backups (with mid-file cancellation and stale temp cleanup), `DAEMON_RESTART_DELAY`, and pre-upgrade child processes.
 * Stage upgrade downloads for `run` and `prepare-upgrade` in unique `upgrades/%download-*` directories using a single-pass, context-aware, timeout-bounded downloader that enforces `DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM` on selected binary URLs, enables `.netrc` safely when present, avoids double-downloading archives, disables keep-alive pooling across retries, and checks for non-empty binaries.
 * Normalize upgrade names to lower case in `prepare-upgrade` unless `COSMOVISOR_DISABLE_RECASE=true`.
+* Ensure the upgrade binary is in place before running backups and hooks, and run app `pre-upgrade` before switching `current`.
 
 ## v1.7.1 - 2025-01-12
 

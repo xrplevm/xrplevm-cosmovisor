@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -545,6 +546,22 @@ func TestDownloadHardeningFlags(t *testing.T) {
 		require.ErrorIs(t, err, getter.ErrSymlinkCopy)
 	})
 
+	t.Run("rejects symlinked binary inside local dir", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "real-autod")
+		require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\necho ok\n"), 0o600))
+		require.NoError(t, os.Chmod(outside, 0o755))
+
+		srcDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(srcDir, "bin"), 0o755))
+		require.NoError(t, os.Symlink(outside, filepath.Join(srcDir, "bin", "autod")))
+
+		cfg := &Config{Home: t.TempDir(), Name: "autod", AllowDownloadBinaries: true}
+		p := upgradetypes.Plan{Name: "v1", Info: fmt.Sprintf(`{"binaries":{"%s":%q}}`, OSArch(), "file://"+srcDir)}
+		err := InstallUpgradeBinary(context.Background(), log.NewNopLogger(), cfg, p)
+		require.ErrorContains(t, err, "downloaded binary doesn't check out")
+		require.NoFileExists(t, cfg.UpgradeBin("v1"))
+	})
+
 	t.Run("sets downloadMaxDuration timeout on non-HTTP getters", func(t *testing.T) {
 		client := newGetterClient(context.Background(), getter.ClientModeFile, "https://example.com/autod", t.TempDir())
 		require.Equal(t, downloadMaxDuration, client.Getters["git"].(*getter.GitGetter).Timeout)
@@ -567,4 +584,104 @@ func TestCopyLocalDirBinaryRespectsCancel(t *testing.T) {
 
 	err := copyLocalDirBinary(ctx, staging, filepath.Join(staging, "bin", "autod"), "autod")
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestWaitForUpgradeBinaryDedupsBadTarAndInfoURL(t *testing.T) {
+	const warnMsg = "upgrade binary not available, waiting for it"
+
+	t.Run("tar.gz returning HTML 200 without checksum logs one WARN", func(t *testing.T) {
+		var gets atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gets.Add(1)
+			_, _ = w.Write([]byte("<html>not a tarball</html>"))
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var buf bytes.Buffer
+		var mu sync.Mutex
+		logger := log.NewLogger(lockedWriter{mu: &mu, buf: &buf})
+		cfg := &Config{
+			Home:                    t.TempDir(),
+			Name:                    "autod",
+			AllowDownloadBinaries:   true,
+			UpgradeBinRetryInterval: 10 * time.Millisecond,
+		}
+		p := upgradetypes.Plan{
+			Name: "v1",
+			Info: fmt.Sprintf(`{"binaries":{"%s":"%s/release.tar.gz"}}`, OSArch(), srv.URL),
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- waitForUpgradeBinary(ctx, logger, cfg, p)
+		}()
+
+		require.Eventually(t, func() bool {
+			return gets.Load() >= 4
+		}, 5*time.Second, 5*time.Millisecond)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+
+		mu.Lock()
+		logged := buf.String()
+		mu.Unlock()
+		require.Equal(t, 1, strings.Count(logged, warnMsg), "logs:\n%s", logged)
+	})
+
+	t.Run("remote info URL checksum mismatch logs one WARN", func(t *testing.T) {
+		var gets atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gets.Add(1)
+			_, _ = w.Write([]byte(`{"binaries":{"any":"https://example.com/autod"}}`))
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var buf bytes.Buffer
+		var mu sync.Mutex
+		logger := log.NewLogger(lockedWriter{mu: &mu, buf: &buf})
+		cfg := &Config{
+			Home:                     t.TempDir(),
+			Name:                     "autod",
+			AllowDownloadBinaries:    true,
+			DownloadMustHaveChecksum: true,
+			UpgradeBinRetryInterval:  10 * time.Millisecond,
+		}
+		p := upgradetypes.Plan{
+			Name: "v1",
+			Info: srv.URL + "/info.json?checksum=sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- waitForUpgradeBinary(ctx, logger, cfg, p)
+		}()
+
+		require.Eventually(t, func() bool {
+			return gets.Load() >= 4
+		}, 5*time.Second, 5*time.Millisecond)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+
+		mu.Lock()
+		logged := buf.String()
+		mu.Unlock()
+		require.Equal(t, 1, strings.Count(logged, warnMsg), "logs:\n%s", logged)
+	})
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }

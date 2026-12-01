@@ -30,6 +30,7 @@ const (
 	EnvRestartUpgrade           = "DAEMON_RESTART_AFTER_UPGRADE"
 	EnvRestartDelay             = "DAEMON_RESTART_DELAY"
 	EnvShutdownGrace            = "DAEMON_SHUTDOWN_GRACE"
+	EnvUpgradeBinRetryInterval  = "DAEMON_UPGRADE_BINARY_RETRY_INTERVAL"
 	EnvSkipBackup               = "UNSAFE_SKIP_BACKUP"
 	EnvDataBackupPath           = "DAEMON_DATA_BACKUP_DIR"
 	EnvInterval                 = "DAEMON_POLL_INTERVAL"
@@ -50,6 +51,8 @@ const (
 
 	cfgFileName  = "config"
 	cfgExtension = "toml"
+
+	minUpgradeBinaryRetryInterval = time.Second
 )
 
 // Config is the information passed in to control the daemon
@@ -61,6 +64,7 @@ type Config struct {
 	RestartAfterUpgrade      bool          `toml:"daemon_restart_after_upgrade" mapstructure:"daemon_restart_after_upgrade" default:"true"`
 	RestartDelay             time.Duration `toml:"daemon_restart_delay" mapstructure:"daemon_restart_delay"`
 	ShutdownGrace            time.Duration `toml:"daemon_shutdown_grace" mapstructure:"daemon_shutdown_grace"`
+	UpgradeBinRetryInterval  time.Duration `toml:"daemon_upgrade_binary_retry_interval" mapstructure:"daemon_upgrade_binary_retry_interval"`
 	PollInterval             time.Duration `toml:"daemon_poll_interval" mapstructure:"daemon_poll_interval" default:"300ms"`
 	UnsafeSkipBackup         bool          `toml:"unsafe_skip_backup" mapstructure:"unsafe_skip_backup" default:"false"`
 	DataBackupPath           string        `toml:"daemon_data_backup_dir" mapstructure:"daemon_data_backup_dir"`
@@ -204,6 +208,7 @@ func GetConfigFromFile(filePath string) (*Config, error) {
 	v.SetDefault(EnvRestartUpgrade, true)
 	v.SetDefault(EnvRestartDelay, time.Duration(0))
 	v.SetDefault(EnvShutdownGrace, time.Duration(0))
+	v.SetDefault(EnvUpgradeBinRetryInterval, time.Duration(0))
 	v.SetDefault(EnvInterval, 300*time.Millisecond)
 	v.SetDefault(EnvSkipBackup, false)
 	v.SetDefault(EnvDataBackupPath, "")
@@ -328,6 +333,17 @@ func GetConfigFromEnv(skipValidate bool) (*Config, error) {
 		}
 	}
 
+	if val := os.Getenv(EnvUpgradeBinRetryInterval); val != "" {
+		d, err := time.ParseDuration(val)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid: %s: %w", EnvUpgradeBinRetryInterval, err))
+		} else if err := validateUpgradeBinRetryInterval(d); err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.UpgradeBinRetryInterval = d
+		}
+	}
+
 	envPreUpgradeMaxRetriesVal := os.Getenv(EnvPreupgradeMaxRetries)
 	if cfg.PreUpgradeMaxRetries, err = strconv.Atoi(envPreUpgradeMaxRetriesVal); err != nil && envPreUpgradeMaxRetriesVal != "" {
 		errs = append(errs, fmt.Errorf("%s could not be parsed to int: %w", EnvPreupgradeMaxRetries, err))
@@ -360,6 +376,13 @@ func (cfg *Config) Logger(dst io.Writer) log.Logger {
 	}
 
 	return logger
+}
+
+func validateUpgradeBinRetryInterval(d time.Duration) error {
+	if d != 0 && d < minUpgradeBinaryRetryInterval {
+		return fmt.Errorf("%s must be 0 or at least %s", EnvUpgradeBinRetryInterval, minUpgradeBinaryRetryInterval)
+	}
+	return nil
 }
 
 func parseEnvDuration(input string) (time.Duration, error) {
@@ -399,6 +422,10 @@ func (cfg *Config) validate() []error {
 		case !info.IsDir():
 			errs = append(errs, fmt.Errorf("%s is not a directory", cfg.Root()))
 		}
+	}
+
+	if err := validateUpgradeBinRetryInterval(cfg.UpgradeBinRetryInterval); err != nil {
+		errs = append(errs, err)
 	}
 
 	// check the DataBackupPath
@@ -632,6 +659,7 @@ func (cfg Config) DetailString() string {
 		{EnvRestartUpgrade, fmt.Sprintf("%t", cfg.RestartAfterUpgrade)},
 		{EnvRestartDelay, cfg.RestartDelay.String()},
 		{EnvShutdownGrace, cfg.ShutdownGrace.String()},
+		{EnvUpgradeBinRetryInterval, cfg.UpgradeBinRetryInterval.String()},
 		{EnvInterval, cfg.PollInterval.String()},
 		{EnvSkipBackup, fmt.Sprintf("%t", cfg.UnsafeSkipBackup)},
 		{EnvDataBackupPath, cfg.DataBackupPath},

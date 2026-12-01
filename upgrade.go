@@ -11,6 +11,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -25,14 +26,20 @@ import (
 )
 
 const (
-	downloadStagingDirPrefix = "%download-"
+	downloadStagingDirPrefix     = "%download-"
+	upgradeBinaryWaitLogInterval = time.Minute
 )
 
 var (
-	downloadHeaderTimeout = 30 * time.Second
-	downloadIdleTimeout   = 30 * time.Second
-	downloadMaxDuration   = 10 * time.Minute
+	downloadHeaderTimeout   = 30 * time.Second
+	downloadIdleTimeout     = 30 * time.Second
+	downloadMaxDuration     = 10 * time.Minute
+	randomTempPathSegmentRe = regexp.MustCompile(`(%download-|cosmovisor-info-|getter)[0-9]+`)
 )
+
+func retryWarnKey(err error) string {
+	return randomTempPathSegmentRe.ReplaceAllString(err.Error(), "${1}*")
+}
 
 var dirArchiveTypes = map[string]struct{}{
 	"tar":     {},
@@ -56,14 +63,47 @@ var dirArchiveExtensions = []string{
 // downloading it if auto-download is enabled) and switches the current link to the upgrade.
 // Call it only when the app does not run, because it modifies the upgrade directories.
 func UpgradeBinary(logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
-	return upgradeBinaryContext(context.Background(), logger, cfg, p)
-}
-
-func upgradeBinaryContext(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
-	if err := ensureUpgradeBinary(ctx, logger, cfg, p); err != nil {
+	if err := ensureUpgradeBinary(context.Background(), logger, cfg, p); err != nil {
 		return err
 	}
 	return cfg.SetCurrentUpgrade(p)
+}
+
+func waitForUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
+	if cfg.UpgradeBinRetryInterval <= 0 {
+		return ensureUpgradeBinary(ctx, logger, cfg, p)
+	}
+
+	var (
+		lastReason string
+		lastLogged time.Time
+	)
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		attemptLogger := logger
+		if attempt > 1 {
+			attemptLogger = log.NewNopLogger()
+		}
+		err := ensureUpgradeBinary(ctx, attemptLogger, cfg, p)
+		if err == nil {
+			if attempt > 1 {
+				logger.Info("upgrade binary installed after waiting", "upgrade", p.Name)
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		reason := retryWarnKey(err)
+		if reason != lastReason || time.Since(lastLogged) >= upgradeBinaryWaitLogInterval {
+			lastReason, lastLogged = reason, time.Now()
+			logger.Warn("upgrade binary not available, waiting for it", "upgrade", p.Name, "retry-interval", cfg.UpgradeBinRetryInterval.String(), "error", err)
+		}
+		sleepOrDone(ctx, cfg.UpgradeBinRetryInterval)
+	}
 }
 
 func ensureUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
