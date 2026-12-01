@@ -105,6 +105,44 @@ func (s *upgradeTestSuite) TestCurrentAlwaysSymlinkToDirectory() {
 	s.assertCurrentLink(cfg, filepath.Join("upgrades", "chain2"))
 }
 
+func (s *upgradeTestSuite) TestSetCurrentUpgradeLeavesLinkUnchangedOnInfoWriteError() {
+	cfg := prepareConfig(
+		s.T(),
+		fmt.Sprintf("%s/%s", workDir, "testdata/validate"),
+		cosmovisor.Config{Name: "dummyd"},
+	)
+
+	s.Require().NoError(os.Mkdir(filepath.Join(cfg.UpgradeDir("chain2"), upgradetypes.UpgradeInfoFilename), 0o755))
+
+	err := cfg.SetCurrentUpgrade(upgradetypes.Plan{Name: "chain2", Height: 49})
+	s.Require().Error(err)
+	requireCurrentBin(s.T(), cfg, cfg.GenesisBin())
+	s.assertCurrentLink(cfg, "genesis")
+}
+
+func (s *upgradeTestSuite) TestCurrentLinkReplacesDanglingSymlink() {
+	cfg := prepareConfig(
+		s.T(),
+		fmt.Sprintf("%s/%s", workDir, "testdata/validate"),
+		cosmovisor.Config{Name: "dummyd"},
+	)
+
+	curLink := filepath.Join(cfg.Root(), "current")
+	s.Require().NoError(os.Symlink("upgrades/does-not-exist", curLink))
+
+	bin, err := cfg.CurrentBin()
+	s.Require().NoError(err)
+	wantGenesis, err := filepath.EvalSymlinks(cfg.GenesisBin())
+	s.Require().NoError(err)
+	s.Require().Equal(wantGenesis, bin)
+
+	s.Require().NoError(os.Remove(curLink))
+	s.Require().NoError(os.Symlink("upgrades/does-not-exist", curLink))
+	s.Require().NoError(cfg.SetCurrentUpgrade(upgradetypes.Plan{Name: "chain2", Height: 49}))
+	requireCurrentBin(s.T(), cfg, cfg.UpgradeBin("chain2"))
+	s.assertCurrentLink(cfg, filepath.Join("upgrades", "chain2"))
+}
+
 func (s *upgradeTestSuite) assertCurrentLink(cfg *cosmovisor.Config, target string) {
 	link := filepath.Join(cfg.Root(), "current")
 

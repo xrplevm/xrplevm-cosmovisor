@@ -117,11 +117,9 @@ func (cfg *Config) UpgradeInfoBatchFilePath() string {
 	return cfg.UpgradeInfoFilePath() + ".batch"
 }
 
-// SymLinkToGenesis creates a symbolic link from "./current" to the genesis directory.
+// SymLinkToGenesis creates a symbolic link from "current" to the genesis directory.
 func (cfg *Config) SymLinkToGenesis() (string, error) {
-	// workdir is set to cosmovisor directory so relative
-	// symlinks are getting resolved correctly
-	if err := os.Symlink(genesisDir, currentLink); err != nil {
+	if err := atomicSymlink(filepath.Join(cfg.Root(), currentLink), genesisDir); err != nil {
 		return "", err
 	}
 
@@ -414,7 +412,7 @@ func (cfg *Config) validate() []error {
 }
 
 // SetCurrentUpgrade sets the named upgrade to be the current link, returns error if this binary doesn't exist
-func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) (rerr error) {
+func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) error {
 	// ensure named upgrade exists
 	bin := cfg.UpgradeBin(u.Name)
 
@@ -422,40 +420,76 @@ func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) (rerr error) {
 		return err
 	}
 
-	// set a symbolic link
-	safeName := url.PathEscape(u.Name)
-	upgrade := filepath.Join(upgradesDir, safeName)
-
-	// remove link if it exists
-	if _, err := os.Stat(currentLink); err == nil {
-		if err := os.Remove(currentLink); err != nil {
-			return fmt.Errorf("failed to remove existing link: %w", err)
-		}
-	}
-
-	// point to the new directory
-	if err := os.Symlink(upgrade, currentLink); err != nil {
-		return fmt.Errorf("creating current symlink: %w", err)
-	}
-
-	cfg.currentUpgrade = u
-	f, err := os.Create(filepath.Join(cfg.Root(), upgrade, upgradetypes.UpgradeInfoFilename))
-	if err != nil {
-		return err
-	}
-	defer func() {
-		cerr := f.Close()
-		if rerr == nil {
-			rerr = cerr
-		}
-	}()
-
 	bz, err := json.Marshal(u)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(bz)
-	return err
+
+	safeName := url.PathEscape(u.Name)
+	upgrade := filepath.Join(upgradesDir, safeName)
+
+	infoPath := filepath.Join(cfg.Root(), upgrade, upgradetypes.UpgradeInfoFilename)
+	if err := AtomicWriteFile(infoPath, bz, 0o600); err != nil {
+		return err
+	}
+
+	if err := atomicSymlink(filepath.Join(cfg.Root(), currentLink), upgrade); err != nil {
+		return fmt.Errorf("creating current symlink: %w", err)
+	}
+
+	cfg.currentUpgrade = u
+	return nil
+}
+
+// AtomicWriteFile writes data to a temporary file in the same directory, syncs it,
+// and renames it atomically into place.
+func AtomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func atomicSymlink(linkPath, target string) error {
+	if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("%s already exists and is not a symlink: %w", linkPath, os.ErrExist)
+	}
+	tmpPath := filepath.Join(
+		filepath.Dir(linkPath),
+		fmt.Sprintf(".%s.tmp.%d.%d", filepath.Base(linkPath), os.Getpid(), time.Now().UnixNano()),
+	)
+	if err := os.Symlink(target, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, linkPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // UpgradeInfo returns the current upgrade info
