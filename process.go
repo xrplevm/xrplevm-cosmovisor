@@ -384,7 +384,7 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 		}
 	}
 
-	if err := ensureUpgradeBinary(ctx, l.logger, l.cfg, l.fw.currentInfo); err != nil {
+	if err := waitForUpgradeBinary(ctx, l.logger, l.cfg, l.fw.currentInfo); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
 		}

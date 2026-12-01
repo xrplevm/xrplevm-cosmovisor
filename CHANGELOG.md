@@ -36,6 +36,10 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 ## [Unreleased]
 
+### Features
+
+* Add `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` (`0` or `>= 1s`) to keep `cosmovisor` waiting and retrying until the upgrade binary is published or placed on disk.
+
 ### Improvements
 
 * [#23720](https://github.com/cosmos/cosmos-sdk/pull/23720) Get block height from db after node execution fails

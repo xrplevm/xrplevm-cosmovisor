@@ -18,6 +18,7 @@ It polls the `upgrade-info.json` file that is created by the x/upgrade module at
     * [Detecting Upgrades](#detecting-upgrades)
     * [Adding Upgrade Binary](#adding-upgrade-binary)
     * [Auto-Download](#auto-download)
+    * [Waiting for the Upgrade Binary](#waiting-for-the-upgrade-binary)
     * [Preparing for an Upgrade](#preparing-for-an-upgrade)
 * [Example: SimApp Upgrade](#example-simapp-upgrade)
     * [Chain Setup](#chain-setup)
@@ -97,6 +98,7 @@ All arguments passed to `cosmovisor run` will be passed to the application binar
 * `DAEMON_RESTART_AFTER_UPGRADE` (*optional*, default = `true`), if `true`, restarts the subprocess with the same command-line arguments and flags (but with the new binary) after a successful upgrade. Otherwise (`false`), `cosmovisor` stops running after an upgrade and requires the system administrator to manually restart it. Note restart is only after the upgrade and does not auto-restart the subprocess after an error occurs.
 * `DAEMON_RESTART_DELAY` (*optional*, default none), allow a node operator to define a delay between the node halt (for upgrade) and upgrade preparation by the specified time. The value must be a duration (e.g. `1s`).
 * `DAEMON_SHUTDOWN_GRACE` (*optional*, default none), if set, send interrupt to binary and wait the specified time to allow for cleanup/cache flush to disk before sending the kill signal. The value must be a duration (e.g. `1s`).
+* `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` (*optional*, default none), if set to a nonzero duration (`>= 1s`, e.g. `5s`), `cosmovisor` keeps running when the upgrade binary is not yet available at the upgrade height and retries at this interval until the binary is in place. See [Waiting for the Upgrade Binary](#waiting-for-the-upgrade-binary). Set to `0` to turn it off.
 * `DAEMON_POLL_INTERVAL` (*optional*, default 300 milliseconds), is the interval length for polling the upgrade plan file. The value must be a duration (e.g. `1s`).
 * `DAEMON_DATA_BACKUP_DIR` option to set a custom backup directory. If not set, `DAEMON_HOME` is used.
 * `UNSAFE_SKIP_BACKUP` (defaults to `false`), if set to `true`, upgrades directly without performing a backup. Otherwise (`false`, default) backs up the data before trying the upgrade. The default value of false is useful and recommended in case of failures and when a backup needed to rollback. We recommend using the default backup option `UNSAFE_SKIP_BACKUP=false`.
@@ -201,7 +203,7 @@ Take this into consideration when using `--upgrade-height`.
 
 Generally, `cosmovisor` requires that the system administrator place all relevant binaries on disk before the upgrade happens. However, for people who don't need such control and want an automated setup (maybe they are syncing a non-validating fullnode and want to do little maintenance), there is another option.
 
-**NOTE: we don't recommend using auto-download** because it doesn't verify in advance if a binary is available. If there will be any issue with downloading a binary, the cosmovisor will stop and won't restart the app (which could lead to a chain halt).
+**NOTE: we don't recommend using auto-download** because it doesn't verify in advance if a binary is available. If there will be any issue with downloading a binary, the cosmovisor will stop and won't restart the app (which could lead to a chain halt), unless `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` is set (see [Waiting for the Upgrade Binary](#waiting-for-the-upgrade-binary)).
 
 If `DAEMON_ALLOW_DOWNLOAD_BINARIES` is set to `true`, and no local binary can be found when an upgrade is triggered, `cosmovisor` will attempt to download and install the binary itself based on the instructions in the `info` attribute in the `data/upgrade-info.json` file. The file is constructed by the x/upgrade module and contains data from the upgrade `Plan` object. The `Plan` has an info field that is expected to have one of the following two valid formats to specify a download:
 
@@ -263,6 +265,31 @@ sha256sum ./testdata/repo/zip_directory/autod.zip
 The result will look something like the following: `29139e1381b8177aec909fab9a75d11381cab5adf7d3af0c05ff1c9c117743a7`.
 
 You can also use `sha512sum` if you would prefer to use longer hashes, or `md5sum` if you would prefer to use broken hashes. Whichever you choose, make sure to set the hash algorithm properly in the checksum argument to the URL.
+
+### Waiting for the Upgrade Binary
+
+By default, `cosmovisor` exits with an error if the upgrade binary is not available when the chain halts for an upgrade. When `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` is set to a nonzero duration (at least `1s`, e.g. `5s`), `cosmovisor` keeps running and retries at that interval until the binary is available, then runs backup, pre-upgrade hooks, and switches `current`.
+
+At each attempt, `cosmovisor`:
+
+1. Uses `upgrades/<name>/bin/$DAEMON_NAME` if it is a regular, non-empty file.
+2. Otherwise, if `DAEMON_ALLOW_DOWNLOAD_BINARIES=true` and `upgrades/<name>` does not exist, fetches the upgrade info and downloads the binary in a single pass into a unique `upgrades/%download-*` directory, moving it atomically to `upgrades/<name>` only after download, checksum verification, and non-empty checks succeed.
+
+While waiting, `cosmovisor` logs a warning on the first failure, whenever the failure reason changes, and at most once per minute while unchanged. Stalled HTTP headers or response bodies time out and retry cleanly, and `SIGTERM`/`SIGQUIT` cancels the wait and cleans staging immediately.
+
+To place a binary manually during a wait, copy to a temporary file on the same filesystem and move it atomically into place (or use `cosmovisor add-upgrade`, which writes atomically):
+
+```shell
+UPGRADE_BIN_DIR="$DAEMON_HOME/cosmovisor/upgrades/v2/bin"
+mkdir -p "$UPGRADE_BIN_DIR"
+cp ./build/simd "$UPGRADE_BIN_DIR/simd.tmp"
+mv "$UPGRADE_BIN_DIR/simd.tmp" "$UPGRADE_BIN_DIR/simd"
+```
+
+Operational notes:
+
+* Manual binaries placed on disk are used as-is without checksum verification.
+* If `upgrades/<name>` already exists without a usable binary, remove it so auto-download can install into it.
 
 ### Preparing for an Upgrade
 
