@@ -53,3 +53,24 @@ func TestPrepareUpgrade(t *testing.T) {
 
 	require.NoError(t, prepareUpgrade(context.Background(), log.NewNopLogger(), cfg, upgradePlan(filepath.Join(testdataRepo, "raw_binary", "missing"))))
 }
+
+func TestPrepareUpgradeRecase(t *testing.T) {
+	cases := map[string]struct {
+		disableRecase bool
+		expectedDir   string
+	}{
+		"name is changed to lower case": {expectedDir: "amazonas"},
+		"recase is disabled":            {disableRecase: true, expectedDir: "Amazonas"},
+	}
+
+	for label, tc := range cases {
+		t.Run(label, func(t *testing.T) {
+			cfg := &cosmovisor.Config{Home: t.TempDir(), Name: "autod", DisableRecase: tc.disableRecase}
+			plan := upgradePlan(rawBinary + "?checksum=" + rawBinaryChecksum)
+			plan.Name = "Amazonas"
+
+			require.NoError(t, prepareUpgrade(context.Background(), log.NewNopLogger(), cfg, plan))
+			require.FileExists(t, cfg.UpgradeBin(tc.expectedDir))
+		})
+	}
+}

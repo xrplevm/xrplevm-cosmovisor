@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -33,9 +32,7 @@ func NewAddUpgradeCmd() *cobra.Command {
 func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgradeName, executablePath, upgradeInfoPath string) error {
 	logger := cfg.Logger(os.Stdout)
 
-	if !cfg.DisableRecase {
-		upgradeName = strings.ToLower(upgradeName)
-	}
+	upgradeName = cosmovisor.UpgradeName(upgradeName, cfg.DisableRecase)
 
 	if _, err := os.Stat(executablePath); err != nil {
 		if os.IsNotExist(err) {

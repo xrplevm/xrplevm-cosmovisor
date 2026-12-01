@@ -95,6 +95,15 @@ func (cfg *Config) UpgradeBin(upgradeName string) string {
 	return filepath.Join(cfg.UpgradeDir(upgradeName), "bin", cfg.Name)
 }
 
+// UpgradeName returns the name that cosmovisor uses for the named upgrade: lower case,
+// or the name as given if disableRecase is true.
+func UpgradeName(upgradeName string, disableRecase bool) string {
+	if disableRecase {
+		return upgradeName
+	}
+	return strings.ToLower(upgradeName)
+}
+
 // UpgradeDir is the directory named upgrade
 func (cfg *Config) UpgradeDir(upgradeName string) string {
 	safeName := url.PathEscape(upgradeName)

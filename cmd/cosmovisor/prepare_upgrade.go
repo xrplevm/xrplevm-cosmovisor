@@ -67,6 +67,7 @@ func prepareUpgradeHandler(cmd *cobra.Command, _ []string) error {
 }
 
 func prepareUpgrade(ctx context.Context, logger log.Logger, cfg *cosmovisor.Config, upgradePlan upgradetypes.Plan) error {
+	upgradePlan.Name = cosmovisor.UpgradeName(upgradePlan.Name, cfg.DisableRecase)
 	logger.Info("Preparing for upgrade", "name", upgradePlan.Name, "height", upgradePlan.Height)
 
 	if err := cosmovisor.InstallUpgradeBinary(ctx, logger, cfg, upgradePlan); err != nil {
