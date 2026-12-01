@@ -3,12 +3,15 @@ package cosmovisor
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
 	dbm "github.com/cometbft/cometbft-db"
 	"github.com/stretchr/testify/require"
+
+	"cosmossdk.io/log/v2"
 
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 )
@@ -245,4 +248,68 @@ func TestParseDBBackend(t *testing.T) {
 			require.Equal(t, tc.expect, got)
 		})
 	}
+}
+
+func TestWaitForUpgradeOrExitAwaitsKilledProcess(t *testing.T) {
+	home := t.TempDir()
+	genBin := filepath.Join(home, "cosmovisor", "genesis", "bin", "dummyd")
+	require.NoError(t, os.MkdirAll(filepath.Dir(genBin), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
+	require.NoError(t, os.WriteFile(genBin, []byte("#!/bin/sh\nexec sleep 30\n"), 0o600))
+	require.NoError(t, os.Chmod(genBin, 0o700))
+
+	cfg := &Config{
+		Home:             home,
+		Name:             "dummyd",
+		PollInterval:     10 * time.Millisecond,
+		UnsafeSkipBackup: true,
+	}
+	t.Chdir(cfg.Root())
+
+	launcher, err := NewLauncher(log.NewTestLogger(t), cfg)
+	require.NoError(t, err)
+
+	cmd := exec.Command(genBin)
+	require.NoError(t, cmd.Start())
+
+	require.NoError(t, os.WriteFile(cfg.UpgradeInfoFilePath(), []byte(`{"name":"chain2","height":10}`), 0o600))
+
+	needsUpdate, err := launcher.WaitForUpgradeOrExit(cmd)
+	require.NoError(t, err)
+	require.True(t, needsUpdate)
+	require.NotNil(t, cmd.ProcessState, "WaitForUpgradeOrExit must wait for killed child to exit")
+	require.True(t, launcher.fw.IsStop(), "fileWatcher must be stopped after upgrade trigger")
+}
+
+func TestLauncherRefreshesWatcherCurrentBinAfterUpgrade(t *testing.T) {
+	home := t.TempDir()
+	genBin := filepath.Join(home, "cosmovisor", "genesis", "bin", "dummyd")
+	upBin := filepath.Join(home, "cosmovisor", "upgrades", "chain2", "bin", "dummyd")
+	require.NoError(t, os.MkdirAll(filepath.Dir(genBin), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(upBin), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
+	require.NoError(t, os.WriteFile(genBin, []byte("#!/bin/sh\nexit 0\n"), 0o600))
+	require.NoError(t, os.Chmod(genBin, 0o700))
+	require.NoError(t, os.WriteFile(upBin, []byte("#!/bin/sh\nexit 0\n"), 0o600))
+	require.NoError(t, os.Chmod(upBin, 0o700))
+
+	cfg := &Config{
+		Home:             home,
+		Name:             "dummyd",
+		PollInterval:     15 * time.Millisecond,
+		UnsafeSkipBackup: true,
+	}
+	t.Chdir(cfg.Root())
+
+	launcher, err := NewLauncher(log.NewTestLogger(t), cfg)
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetCurrentUpgrade(upgradetypes.Plan{Name: "chain2", Height: 10}))
+
+	doUpgrade, err := launcher.Run(nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.False(t, doUpgrade)
+
+	wantBin, err := filepath.EvalSymlinks(upBin)
+	require.NoError(t, err)
+	require.Equal(t, wantBin, launcher.fw.currentBin)
 }

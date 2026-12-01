@@ -195,6 +195,7 @@ func (l Launcher) Run(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 		return false, fmt.Errorf("current binary is invalid: %w", err)
 	}
 
+	l.fw.currentBin = bin
 	l.logger.Info("running app", "path", bin, "args", args)
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = stdin
@@ -264,16 +265,16 @@ func (l Launcher) WaitForUpgradeOrExit(cmd *exec.Cmd) (bool, error) {
 		currentUpgrade = upgradetypes.Plan{}
 	}
 
-	// Buffered so the goroutine can always deliver cmd.Wait()'s result and
-	// return: on the upgrade path below the select picks MonitorUpdate and
-	// never receives from cmdDone, which would otherwise leak this goroutine.
-	cmdDone := make(chan error, 1)
+	var cmdErr error
+	cmdDone := make(chan struct{})
 	go func() {
-		cmdDone <- cmd.Wait()
+		cmdErr = cmd.Wait()
+		close(cmdDone)
 	}()
 
 	select {
 	case <-l.fw.MonitorUpdate(currentUpgrade):
+		l.fw.Stop()
 		// upgrade - kill the process and restart
 		l.logger.Info("daemon shutting down in an attempt to restart")
 
@@ -282,39 +283,32 @@ func (l Launcher) WaitForUpgradeOrExit(cmd *exec.Cmd) (bool, error) {
 			l.logger.Info("sent interrupt to app, waiting for exit")
 			_ = cmd.Process.Signal(syscall.SIGTERM)
 
-			// Wait app exit. Buffered so the goroutine can always deliver the
-			// process state and return: on the ShutdownGrace timeout below the
-			// select stops receiving from psChan, which would otherwise leak it.
-			psChan := make(chan *os.ProcessState, 1)
-			go func() {
-				pstate, _ := cmd.Process.Wait()
-				psChan <- pstate
-			}()
-
 			// Timeout and kill
 			select {
-			case <-psChan:
+			case <-cmdDone:
 				// Normal Exit
 				l.logger.Info("app exited normally")
 			case <-time.After(l.cfg.ShutdownGrace):
 				l.logger.Info("DAEMON_SHUTDOWN_GRACE exceeded, killing app")
 				// Kill after grace period
 				_ = cmd.Process.Kill()
+				<-cmdDone
 			}
 		} else {
 			// Default: Immediate app kill
 			_ = cmd.Process.Kill()
+			<-cmdDone
 		}
-	case err := <-cmdDone:
+	case <-cmdDone:
 		l.fw.Stop()
 		// no error -> command exits normally (eg. short command like `gaiad version`)
-		if err == nil {
+		if cmdErr == nil {
 			return false, nil
 		}
 		// the app x/upgrade causes a panic and the app can die before the filewatcher finds the
 		// update, so we need to recheck update-info file.
 		if !l.fw.CheckUpdate(currentUpgrade) {
-			return false, err
+			return false, cmdErr
 		}
 	}
 	return true, nil
