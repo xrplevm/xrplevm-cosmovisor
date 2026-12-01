@@ -1,10 +1,14 @@
 package cosmovisor
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -352,4 +356,240 @@ func TestLauncherRefreshesWatcherCurrentBinAfterUpgrade(t *testing.T) {
 	wantBin, err := filepath.EvalSymlinks(upBin)
 	require.NoError(t, err)
 	require.Equal(t, wantBin, launcher.fw.currentBin)
+}
+
+func TestWaitForUpgradeOrExitSkipsCheckUpdateOnCancel(t *testing.T) {
+	home := t.TempDir()
+	genBin := filepath.Join(home, "cosmovisor", "genesis", "bin", "dummyd")
+	require.NoError(t, os.MkdirAll(filepath.Dir(genBin), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
+	require.NoError(t, os.WriteFile(genBin, []byte("#!/bin/sh\nexit 1\n"), 0o600))
+	require.NoError(t, os.Chmod(genBin, 0o700))
+
+	cfg := &Config{
+		Home:             home,
+		Name:             "dummyd",
+		PollInterval:     time.Hour,
+		UnsafeSkipBackup: true,
+	}
+	t.Chdir(cfg.Root())
+
+	launcher, err := NewLauncher(log.NewTestLogger(t), cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cfg.UpgradeInfoFilePath(), []byte(`{"name":"chain2","height":10}`), 0o600))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cmd := exec.Command(genBin)
+	require.NoError(t, cmd.Start())
+
+	needsUpdate, err := launcher.waitForUpgradeOrExit(ctx, cmd)
+	require.NoError(t, err)
+	require.False(t, needsUpdate)
+	require.False(t, launcher.fw.needsUpdate)
+}
+
+func TestUniqueBackupDirErrorDoesNotHang(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory execute permissions")
+	}
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o600))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := uniqueBackupDir(dir, time.Now())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "uniqueBackupDir hung on unsearchable directory")
+	}
+}
+
+func TestDoBackupMidFileCancel(t *testing.T) {
+	home := t.TempDir()
+	backupDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "cosmovisor", "genesis", "bin"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(home, "data", "upgrade-info.json"), []byte(`{"name":"chain2","height":10}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, "data", "big.bin"), make([]byte, 64*1024*1024), 0o600))
+
+	cfg := &Config{
+		Home:             home,
+		Name:             "dummyd",
+		UnsafeSkipBackup: false,
+		DataBackupPath:   backupDir,
+	}
+	launcher := Launcher{logger: log.NewTestLogger(t), cfg: cfg}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cr := ctxReader{ctx: ctx, r: bytes.NewReader([]byte("abcdef"))}
+	buf := make([]byte, 3)
+	n, err := cr.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- launcher.doBackup(ctx)
+	}()
+
+	require.Eventually(t, func() bool {
+		entries, err := os.ReadDir(backupDir)
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), backupTempDirPrefix) {
+				if fi, err := os.Stat(filepath.Join(backupDir, entry.Name(), "big.bin")); err == nil && fi.Size() > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond)
+	cancel()
+
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "doBackup did not cancel mid-file")
+	}
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, err = cr.Read(buf)
+	require.ErrorIs(t, err, context.Canceled)
+
+	entries, err := os.ReadDir(backupDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestDoBackupReadOnlySubdirCleanup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	home := t.TempDir()
+	backupDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "cosmovisor", "genesis", "bin"), 0o755))
+	roDataDir := filepath.Join(home, "data", "a-ro")
+	require.NoError(t, os.MkdirAll(roDataDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(roDataDir, "state.bin"), []byte("ok"), 0o600))
+	require.NoError(t, os.Chmod(roDataDir, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(roDataDir, 0o755) })
+	require.NoError(t, os.WriteFile(filepath.Join(home, "data", "upgrade-info.json"), []byte(`{"name":"chain2","height":10}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, "data", "z-big.bin"), make([]byte, 32*1024*1024), 0o600))
+
+	staleRo := filepath.Join(backupDir, ".data-backup-tmp-stale", "ro")
+	require.NoError(t, os.MkdirAll(staleRo, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(staleRo, "old.txt"), []byte("stale"), 0o600))
+	require.NoError(t, os.Chmod(staleRo, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(staleRo, 0o755) })
+
+	cfg := &Config{
+		Home:             home,
+		Name:             "dummyd",
+		UnsafeSkipBackup: false,
+		DataBackupPath:   backupDir,
+	}
+	launcher := Launcher{logger: log.NewTestLogger(t), cfg: cfg}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- launcher.doBackup(ctx)
+	}()
+
+	require.Eventually(t, func() bool {
+		select {
+		case err := <-done:
+			require.FailNowf(t, "doBackup returned before cancel", "err=%v", err)
+		default:
+		}
+		entries, err := os.ReadDir(backupDir)
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), backupTempDirPrefix) && entry.Name() != ".data-backup-tmp-stale" {
+				if _, err := os.Stat(filepath.Join(backupDir, entry.Name(), "a-ro", "state.bin")); err != nil {
+					continue
+				}
+				if fi, err := os.Stat(filepath.Join(backupDir, entry.Name(), "z-big.bin")); err == nil && fi.Size() > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "doBackup did not cancel")
+	}
+
+	entries, err := os.ReadDir(backupDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestRunStepCommandWaitDelay(t *testing.T) {
+	orig := stepCommandWaitDelay
+	stepCommandWaitDelay = 100 * time.Millisecond
+	t.Cleanup(func() { stepCommandWaitDelay = orig })
+
+	dir := t.TempDir()
+	readyFile := filepath.Join(dir, "ready")
+	grandchildPidFile := filepath.Join(dir, "gc.pid")
+	scriptPath := filepath.Join(dir, "hook.sh")
+	script := fmt.Sprintf("#!/bin/sh\nsleep 30 &\necho $! > %q\ntouch %q\ntrap 'exit 143' TERM\nwhile :; do sleep 0.05; done\n", grandchildPidFile, readyFile)
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(scriptPath, 0o700))
+
+	t.Cleanup(func() {
+		if bz, err := os.ReadFile(grandchildPidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(bz))); err == nil {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := runStepCommand(ctx, dir, scriptPath)
+		errCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(readyFile)
+		return err == nil
+	}, 5*time.Second, 5*time.Millisecond)
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, context.Canceled)
+		require.Less(t, time.Since(start), 2*time.Second)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "runStepCommand did not respect WaitDelay when grandchild kept stdout open")
+	}
 }
