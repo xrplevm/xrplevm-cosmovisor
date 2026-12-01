@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -117,11 +118,9 @@ func (cfg *Config) UpgradeInfoBatchFilePath() string {
 	return cfg.UpgradeInfoFilePath() + ".batch"
 }
 
-// SymLinkToGenesis creates a symbolic link from "./current" to the genesis directory.
+// SymLinkToGenesis creates a symbolic link from "current" to the genesis directory.
 func (cfg *Config) SymLinkToGenesis() (string, error) {
-	// workdir is set to cosmovisor directory so relative
-	// symlinks are getting resolved correctly
-	if err := os.Symlink(genesisDir, currentLink); err != nil {
+	if err := atomicSymlink(filepath.Join(cfg.Root(), currentLink), genesisDir); err != nil {
 		return "", err
 	}
 
@@ -146,18 +145,22 @@ func (cfg *Config) WaitRestartDelay() {
 func (cfg *Config) CurrentBin() (string, error) {
 	cur := filepath.Join(cfg.Root(), currentLink)
 
-	// if nothing here, fallback to genesis
-	// if it is there, ensure it is a symlink
+	// Create the symlink to genesis only when current does not exist yet.
+	// Never silently downgrade an existing or broken current link back to genesis.
 	info, err := os.Lstat(cur)
-	if err != nil || (info.Mode()&os.ModeSymlink == 0) {
-		// Create symlink to the genesis
+	if os.IsNotExist(err) {
 		return cfg.SymLinkToGenesis()
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to stat current symlink: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return "", fmt.Errorf("%s already exists and is not a symlink: %w", cur, os.ErrExist)
 	}
 
 	res, err := filepath.EvalSymlinks(cur)
 	if err != nil {
-		// Create symlink to the genesis
-		return cfg.SymLinkToGenesis()
+		return "", fmt.Errorf("failed to resolve current symlink: %w", err)
 	}
 
 	// and return the binary
@@ -185,6 +188,24 @@ func GetConfigFromFile(filePath string) (*Config, error) {
 	// load the env variables
 	// if the env variable is set, it will override the value provided by the config
 	v.AutomaticEnv()
+	// viper reads env overrides only for known keys, so register defaults for every config key.
+	v.SetDefault(EnvHome, "")
+	v.SetDefault(EnvName, "")
+	v.SetDefault(EnvDownloadBin, false)
+	v.SetDefault(EnvDownloadMustHaveChecksum, false)
+	v.SetDefault(EnvRestartUpgrade, true)
+	v.SetDefault(EnvRestartDelay, time.Duration(0))
+	v.SetDefault(EnvShutdownGrace, time.Duration(0))
+	v.SetDefault(EnvInterval, 300*time.Millisecond)
+	v.SetDefault(EnvSkipBackup, false)
+	v.SetDefault(EnvDataBackupPath, "")
+	v.SetDefault(EnvPreupgradeMaxRetries, 0)
+	v.SetDefault(EnvGRPCAddress, "localhost:9090")
+	v.SetDefault(EnvDisableLogs, false)
+	v.SetDefault(EnvColorLogs, true)
+	v.SetDefault(EnvTimeFormatLogs, "kitchen")
+	v.SetDefault(EnvCustomPreupgrade, "")
+	v.SetDefault(EnvDisableRecase, false)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
@@ -194,12 +215,24 @@ func GetConfigFromFile(filePath string) (*Config, error) {
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal configuration: %w", err)
 	}
+	if cfg.DataBackupPath == "" {
+		cfg.DataBackupPath = cfg.Home
+	}
 
 	var (
 		err  error
 		errs []error
 	)
 
+	if cfg.PollInterval <= 0 {
+		errs = append(errs, fmt.Errorf("invalid: %s: must be greater than 0", EnvInterval))
+	}
+	if cfg.RestartDelay < 0 {
+		errs = append(errs, fmt.Errorf("invalid: %s: must not be negative", EnvRestartDelay))
+	}
+	if cfg.ShutdownGrace < 0 {
+		errs = append(errs, fmt.Errorf("invalid: %s: must not be negative", EnvShutdownGrace))
+	}
 	if cfg.TimeFormatLogs, err = getTimeFormatOption(cfg.TimeFormatLogs); err != nil {
 		errs = append(errs, err)
 	}
@@ -384,7 +417,7 @@ func (cfg *Config) validate() []error {
 }
 
 // SetCurrentUpgrade sets the named upgrade to be the current link, returns error if this binary doesn't exist
-func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) (rerr error) {
+func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) error {
 	// ensure named upgrade exists
 	bin := cfg.UpgradeBin(u.Name)
 
@@ -392,40 +425,78 @@ func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) (rerr error) {
 		return err
 	}
 
-	// set a symbolic link
-	safeName := url.PathEscape(u.Name)
-	upgrade := filepath.Join(upgradesDir, safeName)
-
-	// remove link if it exists
-	if _, err := os.Stat(currentLink); err == nil {
-		if err := os.Remove(currentLink); err != nil {
-			return fmt.Errorf("failed to remove existing link: %w", err)
-		}
-	}
-
-	// point to the new directory
-	if err := os.Symlink(upgrade, currentLink); err != nil {
-		return fmt.Errorf("creating current symlink: %w", err)
-	}
-
-	cfg.currentUpgrade = u
-	f, err := os.Create(filepath.Join(cfg.Root(), upgrade, upgradetypes.UpgradeInfoFilename))
-	if err != nil {
-		return err
-	}
-	defer func() {
-		cerr := f.Close()
-		if rerr == nil {
-			rerr = cerr
-		}
-	}()
-
 	bz, err := json.Marshal(u)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(bz)
-	return err
+
+	safeName := url.PathEscape(u.Name)
+	upgrade := filepath.Join(upgradesDir, safeName)
+
+	infoPath := filepath.Join(cfg.Root(), upgrade, upgradetypes.UpgradeInfoFilename)
+	if err := AtomicWriteFile(infoPath, bz, 0o600); err != nil {
+		return err
+	}
+
+	if err := atomicSymlink(filepath.Join(cfg.Root(), currentLink), upgrade); err != nil {
+		return fmt.Errorf("creating current symlink: %w", err)
+	}
+
+	cfg.currentUpgrade = u
+	return nil
+}
+
+// AtomicWriteFile writes data to a temporary file in the same directory, syncs it,
+// and renames it atomically into place.
+func AtomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+var atomicSymlinkSeq atomic.Uint64
+
+func atomicSymlink(linkPath, target string) error {
+	if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("%s already exists and is not a symlink: %w", linkPath, os.ErrExist)
+	}
+	tmpPath := filepath.Join(
+		filepath.Dir(linkPath),
+		fmt.Sprintf(".%s.tmp.%d.%d.%d", filepath.Base(linkPath), os.Getpid(), time.Now().UnixNano(), atomicSymlinkSeq.Add(1)),
+	)
+	if err := os.Symlink(target, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, linkPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // UpgradeInfo returns the current upgrade info

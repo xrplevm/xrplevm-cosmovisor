@@ -152,7 +152,7 @@ pollLoop:
 					logger.Warn("error marshaling JSON for upgrade-info.json", "error", err, "upgrade", uInfos[0])
 					continue
 				}
-				if err := os.WriteFile(cfg.UpgradeInfoFilePath(), jsonBytes, 0o600); err != nil {
+				if err := AtomicWriteFile(cfg.UpgradeInfoFilePath(), jsonBytes, 0o600); err != nil {
 					logger.Warn("error writing upgrade-info.json", "error", err)
 					continue
 				}
@@ -163,7 +163,7 @@ pollLoop:
 					logger.Warn("error marshaling JSON for upgrade-info.json.batch", "error", err, "upgrades", uInfos)
 					continue
 				}
-				if err := os.WriteFile(cfg.UpgradeInfoBatchFilePath(), jsonBytes, 0o600); err != nil {
+				if err := AtomicWriteFile(cfg.UpgradeInfoBatchFilePath(), jsonBytes, 0o600); err != nil {
 					logger.Warn("error writing upgrade-info.json.batch", "error", err)
 					// remove the upgrade-info.json.batch file to avoid non-deterministic behavior
 					err := os.Remove(cfg.UpgradeInfoBatchFilePath())
@@ -188,7 +188,7 @@ pollLoop:
 func (l Launcher) Run(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, error) {
 	bin, err := l.cfg.CurrentBin()
 	if err != nil {
-		return false, fmt.Errorf("error creating symlink to genesis: %w", err)
+		return false, fmt.Errorf("error resolving current binary: %w", err)
 	}
 
 	if err := plan.EnsureBinary(bin); err != nil {
