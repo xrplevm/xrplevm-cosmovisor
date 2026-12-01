@@ -121,6 +121,7 @@ func TestLaunchProcessPreUpgradeExitCode(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, "pre-upgrade command failed")
+				requireCurrentBin(t, cfg, cfg.GenesisBin())
 			}
 		})
 	}
@@ -245,17 +246,37 @@ func TestHelperRunLauncher(t *testing.T) {
 
 func TestLaunchProcessStop(t *testing.T) {
 	for name, tc := range map[string]struct {
-		hook          string
-		marker        string
-		shutdownGrace string
-		group         bool
+		hook             string
+		marker           string
+		shutdownGrace    string
+		group            bool
+		appPreUpgradeBin string
+		env              []string
 	}{
 		"group":        {group: true},
 		"pre-upgrade":  {hook: "preupgrade.sh", marker: "hook-started"},
 		"upgrade-halt": {marker: "shutdown-started", shutdownGrace: "5s"},
+		"app-pre-upgrade": {
+			marker: "pre-upgrade-started",
+			appPreUpgradeBin: "#!/bin/sh\n" +
+				"if [ \"$1\" = pre-upgrade ]; then\n" +
+				"    trap 'kill $child 2>/dev/null; exit 1' TERM\n" +
+				"    echo $$ > \"$DAEMON_HOME/pre-upgrade-started\"\n" +
+				"    sleep 4 &\n" +
+				"    child=$!\n" +
+				"    wait $child\n" +
+				"    exit 0\n" +
+				"fi\n" +
+				"echo upgraded app started\n",
+			env: []string{"GOMAXPROCS=1"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			home := copyTestData(t, filepath.Join(workDir, "testdata", "stop"))
+			if tc.appPreUpgradeBin != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(home, "cosmovisor", "upgrades", "chain2", "bin", "dummyd"), []byte(tc.appPreUpgradeBin), 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(home, "data", "upgrade-info.json"), []byte(`{"name":"chain2","height":10}`), 0o600))
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			executable, err := os.Executable()
@@ -263,6 +284,7 @@ func TestLaunchProcessStop(t *testing.T) {
 			cmd := exec.CommandContext(ctx, executable, "-test.run=^TestHelperRunLauncher$")
 			cmd.Env = append(os.Environ(), "COSMOVISOR_HELPER=1", "DAEMON_HOME="+home,
 				"COSMOVISOR_CUSTOM_PREUPGRADE="+tc.hook, "DAEMON_SHUTDOWN_GRACE="+tc.shutdownGrace)
+			cmd.Env = append(cmd.Env, tc.env...)
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.WaitDelay = time.Second
 			output := newBuffer()
@@ -291,6 +313,7 @@ func TestLaunchProcessStop(t *testing.T) {
 			require.NotContains(t, output.String(), "process already finished")
 			require.NotContains(t, output.String(), "upgrade detected, relaunching")
 			require.NotContains(t, output.String(), "upgraded app started")
+			require.NotContains(t, output.String(), "pre-upgrade command does not exist")
 			require.NoFileExists(t, filepath.Join(home, "pre-upgrade-ran"))
 			current, err := filepath.EvalSymlinks(filepath.Join(home, "cosmovisor", "current"))
 			require.NoError(t, err)
@@ -300,7 +323,7 @@ func TestLaunchProcessStop(t *testing.T) {
 			if tc.shutdownGrace != "" {
 				require.FileExists(t, filepath.Join(home, "data", "upgrade-info.json"))
 			}
-			if tc.hook != "" {
+			if tc.hook != "" || tc.appPreUpgradeBin != "" {
 				childPid, err := os.ReadFile(filepath.Join(home, tc.marker))
 				require.NoError(t, err)
 				pid, err := strconv.Atoi(strings.TrimSpace(string(childPid)))

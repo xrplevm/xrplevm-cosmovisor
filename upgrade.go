@@ -56,11 +56,7 @@ var dirArchiveExtensions = []string{
 // downloading it if auto-download is enabled) and switches the current link to the upgrade.
 // Call it only when the app does not run, because it modifies the upgrade directories.
 func UpgradeBinary(logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
-	return upgradeBinaryContext(context.Background(), logger, cfg, p)
-}
-
-func upgradeBinaryContext(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
-	if err := ensureUpgradeBinary(ctx, logger, cfg, p); err != nil {
+	if err := ensureUpgradeBinary(context.Background(), logger, cfg, p); err != nil {
 		return err
 	}
 	return cfg.SetCurrentUpgrade(p)

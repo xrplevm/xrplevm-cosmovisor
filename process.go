@@ -384,6 +384,13 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 		}
 	}
 
+	if err := ensureUpgradeBinary(ctx, l.logger, l.cfg, l.fw.currentInfo); err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		return false, err
+	}
+
 	if err := l.doBackup(ctx); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
@@ -398,20 +405,17 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 		return false, err
 	}
 
-	if ctx.Err() != nil {
-		return false, nil
-	}
-	if err := upgradeBinaryContext(ctx, l.logger, l.cfg, l.fw.currentInfo); err != nil {
+	if err := l.doPreUpgrade(ctx); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
 		}
 		return false, err
 	}
 
-	if err := l.doPreUpgrade(ctx); err != nil {
-		if ctx.Err() != nil {
-			return false, nil
-		}
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if err := l.cfg.SetCurrentUpgrade(l.fw.currentInfo); err != nil {
 		return false, err
 	}
 
@@ -750,7 +754,6 @@ func (l Launcher) doCustomPreUpgrade(ctx context.Context) error {
 	return nil
 }
 
-// doPreUpgrade runs the upgrade binary's pre-upgrade command and handles its exit codes.
 func (l *Launcher) doPreUpgrade(ctx context.Context) error {
 	counter := 0
 	for {
@@ -784,15 +787,8 @@ func (l *Launcher) doPreUpgrade(ctx context.Context) error {
 	}
 }
 
-// executePreUpgradeCmd runs the pre-upgrade command defined by the application
-// cfg contains the cosmovisor config from the env vars
 func (l *Launcher) executePreUpgradeCmd(ctx context.Context) error {
-	bin, err := l.cfg.CurrentBin()
-	if err != nil {
-		return fmt.Errorf("error while getting current binary path: %w", err)
-	}
-
-	result, err := runStepCommand(ctx, "", bin, "pre-upgrade")
+	result, err := runStepCommand(ctx, "", l.cfg.UpgradeBin(l.fw.currentInfo.Name), "pre-upgrade")
 	if err != nil {
 		return err
 	}
