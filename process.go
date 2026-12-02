@@ -98,19 +98,14 @@ func stopSignalFromContext(ctx context.Context) os.Signal {
 }
 
 func setStopForwarder(ctx context.Context, fn func(os.Signal)) func() {
-	var once sync.Once
-	forward := func(sig os.Signal) {
-		once.Do(func() { fn(sig) })
-	}
-
 	state, hasState := ctx.Value(stopSignalKey{}).(*stopSignalState)
 	if hasState {
 		state.mu.Lock()
-		state.forward = forward
+		state.forward = fn
 		sig := state.sig
 		state.mu.Unlock()
 		if sig != nil {
-			forward(sig)
+			fn(sig)
 		}
 	}
 
@@ -120,7 +115,15 @@ func setStopForwarder(ctx context.Context, fn func(os.Signal)) func() {
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
-			forward(stopSignalFromContext(ctx))
+			if hasState {
+				state.mu.Lock()
+				hasSig := state.sig != nil
+				state.mu.Unlock()
+				if hasSig {
+					return
+				}
+			}
+			fn(syscall.SIGTERM)
 		case <-done:
 		}
 	}()
@@ -136,13 +139,13 @@ func setStopForwarder(ctx context.Context, fn func(os.Signal)) func() {
 	}
 }
 
-// NotifyStopSignal returns a context canceled when SIGTERM or SIGQUIT arrives, keeping
+// NotifyStopSignal returns a context canceled when SIGINT, SIGTERM, or SIGQUIT arrives, keeping
 // the signal handler active until the returned stop function is called.
 func NotifyStopSignal(parent context.Context) (context.Context, func()) {
 	state := &stopSignalState{}
 	ctx, cancel := context.WithCancel(context.WithValue(parent, stopSignalKey{}, state))
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGQUIT, syscall.SIGTERM)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGQUIT, syscall.SIGTERM)
 	stopCh := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -803,7 +806,7 @@ func (l *Launcher) executePreUpgradeCmd(ctx context.Context) error {
 func IsSkipUpgradeHeight(args []string, upgradeInfo upgradetypes.Plan) bool {
 	skipUpgradeHeights := UpgradeSkipHeights(args)
 	for _, h := range skipUpgradeHeights {
-		if h == int(upgradeInfo.Height) {
+		if int64(h) == upgradeInfo.Height {
 			return true
 		}
 	}

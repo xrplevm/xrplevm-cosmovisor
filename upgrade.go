@@ -245,12 +245,16 @@ func downloadUpgrade(ctx context.Context, staging, binaryURL, daemonName string)
 				return fmt.Errorf("cannot set permissions on staged upgrade dir: %w", err)
 			}
 		}
-		if err := ensureUsableBinary(target); err == nil {
-			return nil
+		if isNonSymlinkDir(filepath.Join(staging, "bin")) && isNonSymlinkRegularFile(target) {
+			if err := ensureUsableBinary(target); err == nil {
+				return nil
+			}
 		}
 		rootBin := filepath.Join(staging, daemonName)
-		if err := ensureUsableBinary(rootBin); err == nil {
-			return moveStagedBinary(rootBin, target, daemonName)
+		if isNonSymlinkRegularFile(rootBin) {
+			if err := ensureUsableBinary(rootBin); err == nil {
+				return moveStagedBinary(rootBin, target, daemonName)
+			}
 		}
 		if entries, err := os.ReadDir(staging); err == nil && len(entries) == 1 && entries[0].Type().IsRegular() {
 			singleBin := filepath.Join(staging, entries[0].Name())
@@ -281,9 +285,9 @@ func copyLocalDirBinary(ctx context.Context, staging, target, daemonName string)
 		return fmt.Errorf("cannot read staged upgrade link: %w", err)
 	}
 	srcBin := filepath.Join(srcDir, "bin", daemonName)
-	if info, err := os.Stat(srcBin); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+	if !isNonSymlinkDir(filepath.Join(srcDir, "bin")) || !isNonSymlinkRegularFile(srcBin) {
 		srcBin = filepath.Join(srcDir, daemonName)
-		if info, err := os.Stat(srcBin); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		if !isNonSymlinkRegularFile(srcBin) {
 			return fmt.Errorf("downloaded binary doesn't check out: directory %q does not contain a usable bin/%s or %s file", srcDir, daemonName, daemonName)
 		}
 	}
@@ -521,6 +525,16 @@ func removeStaleDownloadStaging(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+func isNonSymlinkDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir()
+}
+
+func isNonSymlinkRegularFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
 func ensureUsableBinary(path string) error {

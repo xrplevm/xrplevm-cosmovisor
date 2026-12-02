@@ -122,12 +122,13 @@ All arguments passed to `cosmovisor run` will be passed to the application binar
 * `DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM` (*optional*, default = `false`), if `true` cosmovisor will require that a checksum is provided in the upgrade plan for the binary to be downloaded. If `false`, cosmovisor will not require a checksum to be provided, but still check the checksum if one is provided.
 * `DAEMON_RESTART_AFTER_UPGRADE` (*optional*, default = `true`), if `true`, restarts the subprocess with the same command-line arguments and flags (but with the new binary) after a successful upgrade. Otherwise (`false`), `cosmovisor` stops running after an upgrade and requires the system administrator to manually restart it. Note restart is only after the upgrade and does not auto-restart the subprocess after an error occurs.
 * `DAEMON_RESTART_DELAY` (*optional*, default none), allow a node operator to define a delay between the node halt (for upgrade) and upgrade preparation by the specified time. The value must be a duration (e.g. `1s`).
-* `DAEMON_SHUTDOWN_GRACE` (*optional*, default none), if set, send interrupt to binary and wait the specified time to allow for cleanup/cache flush to disk before sending the kill signal. The value must be a duration (e.g. `1s`).
+* `DAEMON_SHUTDOWN_GRACE` (*optional*, default none), if set, send `SIGTERM` to binary and wait the specified time to allow for cleanup/cache flush to disk before sending the kill signal. The value must be a duration (e.g. `1s`).
 * `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` (*optional*, default none), if set to a nonzero duration (`>= 1s`, e.g. `5s`), `cosmovisor` keeps running when the upgrade binary is not yet available at the upgrade height and retries at this interval until the binary is in place. See [Waiting for the Upgrade Binary](#waiting-for-the-upgrade-binary). Set to `0` to turn it off.
 * `DAEMON_POLL_INTERVAL` (*optional*, default 300 milliseconds), is the interval length for polling the upgrade plan file. The value must be a duration (e.g. `1s`).
 * `DAEMON_DATA_BACKUP_DIR` option to set a custom backup directory. If not set, `DAEMON_HOME` is used.
 * `UNSAFE_SKIP_BACKUP` (defaults to `false`), if set to `true`, upgrades directly without performing a backup. Otherwise (`false`, default) backs up the data before trying the upgrade. The default value of false is useful and recommended in case of failures and when a backup needed to rollback. We recommend using the default backup option `UNSAFE_SKIP_BACKUP=false`.
 * `DAEMON_PREUPGRADE_MAX_RETRIES` (defaults to `0`). The maximum number of times to call [`pre-upgrade`](https://docs.cosmos.network/main/build/building-apps/app-upgrade#pre-upgrade-handling) in the application after exit status of `31`. After the maximum number of retries, Cosmovisor fails the upgrade.
+* `DAEMON_GRPC_ADDRESS` (*optional*, default `localhost:9090`), the gRPC endpoint used by `prepare-upgrade` and the batch upgrade watcher to query the node.
 * `COSMOVISOR_DISABLE_LOGS` (defaults to `false`). If set to true, this will disable Cosmovisor logs (but not the underlying process) completely. This may be useful, for example, when a Cosmovisor subcommand you are executing returns a valid JSON you are then parsing, as logs added by Cosmovisor make this output not a valid JSON.
 * `COSMOVISOR_COLOR_LOGS` (defaults to `true`). If set to true, this will colorise Cosmovisor logs (but not the underlying process).
 * `COSMOVISOR_TIMEFORMAT_LOGS` (defaults to `kitchen`). If set to a value (`layout|ansic|unixdate|rubydate|rfc822|rfc822z|rfc850|rfc1123|rfc1123z|rfc3339|rfc3339nano|kitchen`), this will add timestamp prefix to Cosmovisor logs (but not the underlying process).
@@ -209,8 +210,10 @@ The following heuristic is applied to detect the upgrade:
 
 When the upgrade mechanism is triggered, `cosmovisor` will:
 
-1. if `DAEMON_ALLOW_DOWNLOAD_BINARIES` is enabled, start by auto-downloading a new binary into `cosmovisor/upgrades/<name>/bin` (where `<name>` is the `upgrade-info.json:name` attribute);
-2. update the `current` symbolic link to point to the new directory and save `data/upgrade-info.json` to `cosmovisor/current/upgrade-info.json`.
+1. verify that `cosmovisor/upgrades/<name>/bin/$DAEMON_NAME` is ready (or, if `DAEMON_ALLOW_DOWNLOAD_BINARIES` is enabled, stage and atomically move the downloaded binary into `cosmovisor/upgrades/<name>`, retrying when `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` is set);
+2. back up the data directory unless `UNSAFE_SKIP_BACKUP=true`;
+3. run `COSMOVISOR_CUSTOM_PREUPGRADE` (if set) and the staged binary's `pre-upgrade` command;
+4. atomically save `data/upgrade-info.json` to `cosmovisor/upgrades/<name>/upgrade-info.json` and swap the `current` symbolic link to `upgrades/<name>`.
 
 ### Adding Upgrade Binary
 
@@ -283,7 +286,7 @@ Note that for this mechanism to provide strong security guarantees, all URLs sho
 Two limits to know about:
 
 * If the download URL points to a local directory (no scheme or `file://`), `cosmovisor` copies only the daemon binary (`bin/<daemon>` or `<daemon>`) into `upgrades/<name>`. Other files in that directory, such as shared libraries or hook scripts, are not copied. Use an archive URL, or install the upgrade by hand, if the upgrade needs them.
-* `SIGTERM` and `SIGQUIT` cancel the download, but archive extraction is not interrupted: `cosmovisor` stops after the extraction ends. If the process is force-killed meanwhile, a `upgrades/%download-*` directory can remain. A later install attempt removes staging directories that are older than 11 minutes.
+* `SIGINT`, `SIGTERM`, and `SIGQUIT` cancel the download, but archive extraction is not interrupted: `cosmovisor` stops after the extraction ends. If the process is force-killed meanwhile, a `upgrades/%download-*` directory can remain. A later install attempt removes staging directories that are older than 11 minutes.
 
 To properly create a sha256 checksum on linux, you can use the `sha256sum` utility. For example:
 
@@ -304,7 +307,7 @@ At each attempt, `cosmovisor`:
 1. Uses `upgrades/<name>/bin/$DAEMON_NAME` if it is a regular, non-empty file.
 2. Otherwise, if `DAEMON_ALLOW_DOWNLOAD_BINARIES=true` and `upgrades/<name>` does not exist, fetches the upgrade info and downloads the binary in a single pass into a unique `upgrades/%download-*` directory, moving it atomically to `upgrades/<name>` only after download, checksum verification, and non-empty checks succeed.
 
-While waiting, `cosmovisor` logs a warning on the first failure, whenever the failure reason changes, and at most once per minute while unchanged. Stalled HTTP headers or response bodies time out and retry cleanly, and `SIGTERM`/`SIGQUIT` cancels the wait and cleans staging. A download in progress stops at once. An archive extraction in progress finishes first (see [Auto-Download](#auto-download)).
+While waiting, `cosmovisor` logs a warning on the first failure, whenever the failure reason changes, and at most once per minute while unchanged. Stalled HTTP headers or response bodies time out and retry cleanly, and `SIGINT`/`SIGTERM`/`SIGQUIT` cancels the wait and cleans staging. A download in progress stops at once. An archive extraction in progress finishes first (see [Auto-Download](#auto-download)).
 
 To place a binary manually during a wait, copy to a temporary file on the same filesystem and move it atomically into place (or use `cosmovisor add-upgrade`, which writes atomically):
 

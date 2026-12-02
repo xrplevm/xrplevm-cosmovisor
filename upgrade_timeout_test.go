@@ -546,6 +546,22 @@ func TestDownloadHardeningFlags(t *testing.T) {
 		require.ErrorIs(t, err, getter.ErrSymlinkCopy)
 	})
 
+	t.Run("rejects symlinked binary inside local dir", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "real-autod")
+		require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\necho ok\n"), 0o600))
+		require.NoError(t, os.Chmod(outside, 0o755))
+
+		srcDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(srcDir, "bin"), 0o755))
+		require.NoError(t, os.Symlink(outside, filepath.Join(srcDir, "bin", "autod")))
+
+		cfg := &Config{Home: t.TempDir(), Name: "autod", AllowDownloadBinaries: true}
+		p := upgradetypes.Plan{Name: "v1", Info: fmt.Sprintf(`{"binaries":{"%s":%q}}`, OSArch(), "file://"+srcDir)}
+		err := InstallUpgradeBinary(context.Background(), log.NewNopLogger(), cfg, p)
+		require.ErrorContains(t, err, "downloaded binary doesn't check out")
+		require.NoFileExists(t, cfg.UpgradeBin("v1"))
+	})
+
 	t.Run("sets downloadMaxDuration timeout on non-HTTP getters", func(t *testing.T) {
 		client := newGetterClient(context.Background(), getter.ClientModeFile, "https://example.com/autod", t.TempDir())
 		require.Equal(t, downloadMaxDuration, client.Getters["git"].(*getter.GitGetter).Timeout)

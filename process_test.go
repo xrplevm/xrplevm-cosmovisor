@@ -98,30 +98,63 @@ func TestLaunchProcess(t *testing.T) {
 }
 
 func TestLaunchProcessPreUpgradeExitCode(t *testing.T) {
-	for code, expectUpgrade := range map[int]bool{0: true, 1: true, 2: false, 30: false} {
-		t.Run(fmt.Sprint(code), func(t *testing.T) {
+	cases := []struct {
+		name          string
+		script        string
+		maxRetries    int
+		expectUpgrade bool
+		expectErr     string
+		expectRuns    int
+	}{
+		{name: "0", script: "#!/bin/sh\nexit 0\n", expectUpgrade: true},
+		{name: "1", script: "#!/bin/sh\nexit 1\n", expectUpgrade: true},
+		{name: "2", script: "#!/bin/sh\nexit 2\n", expectErr: "pre-upgrade command failed"},
+		{name: "30", script: "#!/bin/sh\nexit 30\n", expectErr: "pre-upgrade command failed"},
+		{
+			name:       "31 retries exhausted",
+			script:     "#!/bin/sh\necho x >> %q\nexit 31\n",
+			maxRetries: 2,
+			expectErr:  "reached max attempt of retries - 2",
+			expectRuns: 3,
+		},
+		{name: "signal death", script: "#!/bin/sh\nkill -KILL $$\n", expectErr: "pre-upgrade command failed"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg := prepareConfig(
 				t,
 				fmt.Sprintf("%s/%s", workDir, "testdata/validate"),
 				cosmovisor.Config{
-					Name:             "dummyd",
-					PollInterval:     15,
-					UnsafeSkipBackup: true,
+					Name:                 "dummyd",
+					PollInterval:         15,
+					UnsafeSkipBackup:     true,
+					PreUpgradeMaxRetries: tc.maxRetries,
 				},
 			)
-			require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), fmt.Appendf(nil, "#!/bin/sh\nexit %d\n", code), 0o600))
+			runsFile := filepath.Join(cfg.Home, "preupgrade-runs")
+			script := tc.script
+			if tc.expectRuns > 0 {
+				script = fmt.Sprintf(script, runsFile)
+			}
+			require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), []byte(script), 0o600))
 
 			launcher, err := cosmovisor.NewLauncher(log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor"), cfg)
 			require.NoError(t, err)
 
 			stdin, _ := os.Open(os.DevNull)
 			doUpgrade, err := launcher.Run([]string{"foo", "bar", "1234", cfg.UpgradeInfoFilePath()}, stdin, newBuffer(), newBuffer())
-			require.Equal(t, expectUpgrade, doUpgrade)
-			if expectUpgrade {
+			require.Equal(t, tc.expectUpgrade, doUpgrade)
+			if tc.expectUpgrade {
 				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, "pre-upgrade command failed")
+				require.ErrorContains(t, err, tc.expectErr)
 				requireCurrentBin(t, cfg, cfg.GenesisBin())
+			}
+			if tc.expectRuns > 0 {
+				bz, err := os.ReadFile(runsFile)
+				require.NoError(t, err)
+				require.Equal(t, tc.expectRuns, strings.Count(string(bz), "\n"))
 			}
 		})
 	}
@@ -250,10 +283,12 @@ func TestLaunchProcessStop(t *testing.T) {
 		marker           string
 		shutdownGrace    string
 		group            bool
+		sig              syscall.Signal
 		appPreUpgradeBin string
 		env              []string
 	}{
 		"group":        {group: true},
+		"interrupt":    {sig: syscall.SIGINT},
 		"pre-upgrade":  {hook: "preupgrade.sh", marker: "hook-started"},
 		"upgrade-halt": {marker: "shutdown-started", shutdownGrace: "5s"},
 		"app-pre-upgrade": {
@@ -308,7 +343,11 @@ func TestLaunchProcessStop(t *testing.T) {
 			if tc.group {
 				pid = -pid
 			}
-			require.NoError(t, syscall.Kill(pid, syscall.SIGTERM))
+			sig := tc.sig
+			if sig == 0 {
+				sig = syscall.SIGTERM
+			}
+			require.NoError(t, syscall.Kill(pid, sig))
 			require.NoError(t, cmd.Wait(), "helper output:\n%s", output.String())
 			require.NotContains(t, output.String(), "process already finished")
 			require.NotContains(t, output.String(), "upgrade detected, relaunching")
@@ -445,6 +484,71 @@ func TestNotifyStopSignalParentCancelStopsApp(t *testing.T) {
 		stop()
 		stop()
 	})
+}
+
+func TestNotifyStopSignalForwardsFollowUpSIGQUIT(t *testing.T) {
+	home := t.TempDir()
+	genBin := filepath.Join(home, "cosmovisor", "genesis", "bin", "dummyd")
+	readyFile := filepath.Join(home, "ready")
+	gotTermFile := filepath.Join(home, "got-term")
+	gotQuitFile := filepath.Join(home, "got-quit")
+	pidFile := filepath.Join(home, "child.pid")
+	require.NoError(t, os.MkdirAll(filepath.Dir(genBin), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
+	script := fmt.Sprintf("#!/bin/sh\necho $$ > %q\ntrap 'touch %q' TERM\ntrap 'touch %q; exit 0' QUIT\ntouch %q\nwhile :; do sleep 0.05; done\n", pidFile, gotTermFile, gotQuitFile, readyFile)
+	require.NoError(t, os.WriteFile(genBin, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(genBin, 0o700))
+
+	cfg := &cosmovisor.Config{
+		Home:             home,
+		Name:             "dummyd",
+		PollInterval:     time.Hour,
+		UnsafeSkipBackup: true,
+	}
+	t.Chdir(cfg.Root())
+
+	launcher, err := cosmovisor.NewLauncher(log.NewTestLogger(t), cfg)
+	require.NoError(t, err)
+
+	ctx, stop := cosmovisor.NotifyStopSignal(context.Background())
+	defer stop()
+
+	done := make(chan struct{})
+	var doUpgrade bool
+	var runErr error
+	go func() {
+		defer close(done)
+		doUpgrade, runErr = launcher.RunContext(ctx, nil, nil, newBuffer(), newBuffer())
+	}()
+	t.Cleanup(func() {
+		if bz, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(bz))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		<-done
+	})
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(readyFile)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(gotTermFile)
+		return err == nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGQUIT))
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "follow-up SIGQUIT was not forwarded after SIGTERM")
+	}
+	require.NoError(t, runErr)
+	require.False(t, doUpgrade)
+	require.FileExists(t, gotQuitFile)
 }
 
 func TestRunContextCancelDoesNotKillAppOnMonitorUpdate(t *testing.T) {

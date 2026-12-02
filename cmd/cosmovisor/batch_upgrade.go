@@ -113,7 +113,7 @@ func processUpgradeList(cfg *cosmovisor.Config, upgradeList [][]string) error {
 	}
 
 	// Write to output file
-	err = os.WriteFile(cfg.UpgradeInfoBatchFilePath(), batchData, 0o600)
+	err = cosmovisor.AtomicWriteFile(cfg.UpgradeInfoBatchFilePath(), batchData, 0o600)
 	if err != nil {
 		return fmt.Errorf("error writing combined JSON to file: %w", err)
 	}

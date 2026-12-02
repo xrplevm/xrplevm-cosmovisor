@@ -466,6 +466,31 @@ func (s *argsTestSuite) TestUpgradeBinaryRetryInterval() {
 			s.Require().Equal(tc.expected, cfg.UpgradeBinRetryInterval)
 		})
 	}
+
+	s.Run("env 0 overrides non-zero config file value", func() {
+		cfgPath := writeConfigFile("5s")
+		s.T().Setenv(EnvUpgradeBinRetryInterval, "0")
+		cfg, err := GetConfigFromFile(cfgPath)
+		s.Require().NoError(err)
+		s.Require().Equal(time.Duration(0), cfg.UpgradeBinRetryInterval)
+	})
+
+	s.Run("Export integer nanoseconds round-trip", func() {
+		exportHome := s.setUpDir()
+		s.T().Setenv(EnvUpgradeBinRetryInterval, "")
+		orig := Config{
+			Home:                    exportHome,
+			Name:                    "test",
+			PollInterval:            300 * time.Millisecond,
+			UnsafeSkipBackup:        true,
+			UpgradeBinRetryInterval: 5 * time.Second,
+		}
+		path, err := orig.Export()
+		s.Require().NoError(err)
+		loaded, err := GetConfigFromFile(path)
+		s.Require().NoError(err)
+		s.Require().Equal(5*time.Second, loaded.UpgradeBinRetryInterval)
+	})
 }
 
 func (s *argsTestSuite) TestDetailString() {
@@ -475,6 +500,7 @@ func (s *argsTestSuite) TestDetailString() {
 	downloadMustHaveChecksum := true
 	restartAfterUpgrade := true
 	pollInterval := 406 * time.Millisecond
+	upgradeBinRetryInterval := 5 * time.Second
 	unsafeSkipBackup := false
 	dataBackupPath := "/home"
 	preupgradeMaxRetries := 8
@@ -485,6 +511,7 @@ func (s *argsTestSuite) TestDetailString() {
 		DownloadMustHaveChecksum: downloadMustHaveChecksum,
 		RestartAfterUpgrade:      restartAfterUpgrade,
 		PollInterval:             pollInterval,
+		UpgradeBinRetryInterval:  upgradeBinRetryInterval,
 		UnsafeSkipBackup:         unsafeSkipBackup,
 		DataBackupPath:           dataBackupPath,
 		PreUpgradeMaxRetries:     preupgradeMaxRetries,
@@ -498,6 +525,7 @@ func (s *argsTestSuite) TestDetailString() {
 		fmt.Sprintf("%s: %t", EnvDownloadMustHaveChecksum, downloadMustHaveChecksum),
 		fmt.Sprintf("%s: %t", EnvRestartUpgrade, restartAfterUpgrade),
 		fmt.Sprintf("%s: %s", EnvInterval, pollInterval),
+		fmt.Sprintf("%s: %s", EnvUpgradeBinRetryInterval, upgradeBinRetryInterval),
 		fmt.Sprintf("%s: %t", EnvSkipBackup, unsafeSkipBackup),
 		fmt.Sprintf("%s: %s", EnvDataBackupPath, home),
 		fmt.Sprintf("%s: %d", EnvPreupgradeMaxRetries, preupgradeMaxRetries),
