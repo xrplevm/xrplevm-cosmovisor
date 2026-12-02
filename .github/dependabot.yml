@@ -8,8 +8,6 @@ updates:
       time: "02:00"
     cooldown:
       default-days: 7
-    labels:
-      - dependencies
 
   - package-ecosystem: gomod
     directory: "/"
@@ -19,5 +17,3 @@ updates:
       time: "02:00"
     cooldown:
       default-days: 7
-    labels:
-      - dependencies

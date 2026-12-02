@@ -1,4 +1,4 @@
-name: Cosmovisor CI
+name: CI
 
 on:
   pull_request:
@@ -53,12 +53,7 @@ jobs:
           version: v2.15.0
           args: --config=.golangci.yml --timeout=5m
       - name: Check formatting
-        run: |
-          diff="$(golangci-lint fmt --diff -c .golangci.yml)"
-          if [ -n "$diff" ]; then
-            printf '%s\n' "$diff"
-            exit 1
-          fi
+        run: golangci-lint fmt --diff -c .golangci.yml
 
   tidy:
     name: Go Mod Tidy

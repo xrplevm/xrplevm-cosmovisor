@@ -1,4 +1,4 @@
-name: Release Cosmovisor
+name: Release
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       commit_branch:
-        description: Branch or commit SHA to tag and release
+        description: Commit SHA on main (or main) to tag and release
         type: string
         required: true
         default: main
@@ -29,12 +29,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   release:
-    name: Release Cosmovisor
+    name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -47,6 +47,18 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
+
+      - name: Verify commit is on main
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$SHA" --jq '.status')"
+          if [[ "$STATUS" != "identical" && "$STATUS" != "behind" ]]; then
+            echo "Commit $SHA is not merged into main (compare status: $STATUS)" >&2
+            exit 1
+          fi
 
       - name: Resolve and validate release tag
         id: tag
@@ -61,7 +73,7 @@ jobs:
             TAG="$REF_NAME"
           fi
 
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
             echo "Invalid tag: $TAG (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
             exit 1
           fi
@@ -82,8 +94,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.value }}
         run: |
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+          if OUT="$(gh api -i "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>&1)"; then
             echo "Tag $TAG already exists on origin" >&2
+            exit 1
+          elif ! printf '%s\n' "$OUT" | grep -q 'HTTP/[0-9.]* 404'; then
+            echo "Failed to check whether tag $TAG exists:" >&2
+            printf '%s\n' "$OUT" >&2
             exit 1
           fi
 
@@ -134,8 +150,18 @@ jobs:
           TAG: ${{ steps.tag.outputs.value }}
           IS_DRAFT: ${{ inputs.draft }}
         run: |
-          if [ "$IS_DRAFT" = "true" ]; then
-            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --latest=false
-          else
-            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --latest=false --draft=false
+          ARGS=(--prerelease --latest=false)
+          if [ "$IS_DRAFT" != "true" ]; then
+            ARGS+=(--draft=false)
           fi
+
+          for attempt in 1 2 3 4 5; do
+            if gh release edit "$TAG" -R "$GITHUB_REPOSITORY" "${ARGS[@]}"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Failed to mark $TAG as prerelease after 5 attempts" >&2
+              exit 1
+            fi
+            sleep 3
+          done

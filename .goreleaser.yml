@@ -3,7 +3,7 @@ version: 2
 project_name: cosmovisor
 
 git:
-  tag_sort: -version:creatordate
+  tag_sort: -creatordate
 
 before:
   hooks:
@@ -40,6 +40,8 @@ archives:
         formats:
           - zip
     files:
+      - LICENSE
+      - NOTICE
       - README.md
       - CHANGELOG.md
 
@@ -52,6 +54,7 @@ snapshot:
 
 release:
   disable: false
+  replace_existing_draft: true
   name_template: "{{ .Tag }}"
   target_commitish: "{{ .FullCommit }}"
   make_latest: '{{ if eq (envOrDefault "MAKE_LATEST" "true") "true" }}true{{ else }}false{{ end }}'
