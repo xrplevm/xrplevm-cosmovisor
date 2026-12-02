@@ -29,7 +29,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
@@ -39,6 +39,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write # create release tags and publish GitHub releases
+    outputs:
+      tag: ${{ steps.tag.outputs.value }}
+      sha: ${{ steps.tag.outputs.sha }}
+      is_latest: ${{ steps.tag.outputs.is_latest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +58,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           SHA="$(git rev-parse HEAD)"
-          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$SHA" --jq '.status')"
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/refs/heads/main...$SHA" --jq '.status')"
           if [[ "$STATUS" != "identical" && "$STATUS" != "behind" ]]; then
             echo "Commit $SHA is not merged into main (compare status: $STATUS)" >&2
             exit 1
@@ -65,6 +69,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_IS_LATEST: ${{ inputs.is_latest_release }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -73,7 +78,7 @@ jobs:
             TAG="$REF_NAME"
           fi
 
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "Invalid tag: $TAG (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
             exit 1
           fi
@@ -85,8 +90,20 @@ jobs:
             IS_PRERELEASE="false"
           fi
 
-          echo "value=$TAG" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            IS_LATEST="false"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_IS_LATEST" != "true" ]; then
+            IS_LATEST="false"
+          else
+            IS_LATEST="true"
+          fi
+
+          {
+            echo "value=$TAG"
+            echo "is_prerelease=$IS_PRERELEASE"
+            echo "is_latest=$IS_LATEST"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Verify tag is available and create local tag
         if: github.event_name == 'workflow_dispatch'
@@ -97,7 +114,7 @@ jobs:
           if OUT="$(gh api -i "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>&1)"; then
             echo "Tag $TAG already exists on origin" >&2
             exit 1
-          elif ! printf '%s\n' "$OUT" | grep -q 'HTTP/[0-9.]* 404'; then
+          elif [[ ! "${OUT%%$'\n'*}" =~ ^HTTP/[0-9.]+[[:space:]]404([[:space:]]|$) ]]; then
             echo "Failed to check whether tag $TAG exists:" >&2
             printf '%s\n' "$OUT" >&2
             exit 1
@@ -141,7 +158,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.value }}
-          MAKE_LATEST: ${{ steps.tag.outputs.is_prerelease != 'true' && (github.event_name != 'workflow_dispatch' || inputs.is_latest_release) }}
+          MAKE_LATEST: ${{ steps.tag.outputs.is_latest }}
 
       - name: Mark GitHub prerelease
         if: steps.tag.outputs.is_prerelease == 'true'
@@ -165,3 +182,63 @@ jobs:
             fi
             sleep 3
           done
+
+  docker:
+    name: Publish Docker Image
+    needs: [release]
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push container image to GHCR
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image tags
+        id: meta
+        env:
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+          IS_LATEST: ${{ needs.release.outputs.is_latest }}
+        run: |
+          IMAGE="ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:${TAG}"
+            if [ "$IS_LATEST" = "true" ]; then
+              echo "${IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            VERSION=${{ needs.release.outputs.tag }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.release.outputs.tag }}
+            org.opencontainers.image.revision=${{ needs.release.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0

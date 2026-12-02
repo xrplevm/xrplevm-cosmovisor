@@ -9,6 +9,7 @@ It polls the `upgrade-info.json` file that is created by the x/upgrade module at
 * [Contributing](#contributing)
 * [Setup](#setup)
     * [Installation](#installation)
+    * [Docker](#docker)
     * [Command Line Arguments And Environment Variables](#command-line-arguments-and-environment-variables)
     * [Folder Layout](#folder-layout)
 * [Usage](#usage)
@@ -66,6 +67,42 @@ Alternatively, for building from source, simply run `make cosmovisor`. The binar
 
 > [!NOTE]
 > Release binaries and `go install` builds embed the `cosmovisor` version automatically. Building from source with `make cosmovisor` does not set a release version unless built with `-ldflags "-X main.version=<version>"`.
+
+### Docker
+
+Multi-arch container images (`linux/amd64`, `linux/arm64`) are published to GHCR on each release:
+
+```shell
+docker pull ghcr.io/xrplevm/xrplevm-cosmovisor:v1.7.3-xrplevm.1
+```
+
+Each release publishes `:<tag>` (and `:latest` for non-prerelease releases marked as latest). The image uses `debian:trixie-slim` with `ca-certificates`, `curl`, `jq`, `lz4`, `procps`, `tar`, `unzip`, and `wget` (glibc runtime for CGO-linked node binaries plus shell, archive, and inspection tools for manual upgrades and `COSMOVISOR_CUSTOM_PREUPGRADE` scripts) and places `cosmovisor` at `/usr/local/bin/cosmovisor` with `ENTRYPOINT ["cosmovisor"]`.
+
+Example `docker-compose.yml` service mounting the node data directory:
+
+```yaml
+services:
+  node:
+    image: ghcr.io/xrplevm/xrplevm-cosmovisor:v1.7.3-xrplevm.1
+    container_name: node
+    restart: always
+    command: ["run", "start"]
+    environment:
+      DAEMON_NAME: exrpd
+      DAEMON_HOME: /root/.exrpd
+      DAEMON_RESTART_AFTER_UPGRADE: "true"
+      DAEMON_UPGRADE_BINARY_RETRY_INTERVAL: "5s"
+    volumes:
+      - /mnt/full-history-0/.exrpd:/root/.exrpd
+    ports:
+      - "26656:26656"
+      - "26657:26657"
+      - "9090:9090"
+      - "1317:1317"
+      - "26660:26660"
+```
+
+Because the image ships only `cosmovisor` (no application binary or validator keys), place the initial binary in `$DAEMON_HOME/cosmovisor/genesis/bin/$DAEMON_NAME` (or run `cosmovisor init <path>`) once before the first start.
 
 ### Command Line Arguments And Environment Variables
 
