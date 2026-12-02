@@ -1,9 +1,6 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       commit_branch:
@@ -15,13 +12,8 @@ on:
         description: Release tag (e.g. v1.7.3-xrplevm.1)
         type: string
         required: true
-      is_latest_release:
-        description: Mark as the latest GitHub release
-        type: boolean
-        required: true
-        default: true
-      draft:
-        description: Publish as a draft release
+      prerelease:
+        description: Mark as a prerelease (does not update latest)
         type: boolean
         required: false
         default: false
@@ -29,7 +21,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
@@ -39,22 +31,25 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write # create release tags and publish GitHub releases
+    outputs:
+      tag: ${{ steps.tag.outputs.value }}
+      sha: ${{ steps.tag.outputs.sha }}
+      is_latest: ${{ steps.tag.outputs.is_latest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_branch || github.ref }}
+          ref: ${{ inputs.commit_branch }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
 
       - name: Verify commit is on main
-        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           SHA="$(git rev-parse HEAD)"
-          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$SHA" --jq '.status')"
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/refs/heads/main...$SHA" --jq '.status')"
           if [[ "$STATUS" != "identical" && "$STATUS" != "behind" ]]; then
             echo "Commit $SHA is not merged into main (compare status: $STATUS)" >&2
             exit 1
@@ -63,55 +58,56 @@ jobs:
       - name: Resolve and validate release tag
         id: tag
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$REF_NAME"
-          fi
+          TAG="$INPUT_TAG"
 
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
-            echo "Invalid tag: $TAG (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z-]+(\.[0-9a-z-]+)*)?$ ]] || [ "${#TAG}" -gt 128 ]; then
+            echo "Invalid tag: $TAG (expected lowercase vX.Y.Z or vX.Y.Z-suffix, max 128 chars)" >&2
             exit 1
           fi
 
-          TAG_LOWER="$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$TAG_LOWER" == *-rc* ]]; then
+          if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$TAG" == *-rc* ]]; then
             IS_PRERELEASE="true"
+            IS_LATEST="false"
           else
             IS_PRERELEASE="false"
+            IS_LATEST="true"
           fi
 
-          echo "value=$TAG" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          {
+            echo "value=$TAG"
+            echo "is_prerelease=$IS_PRERELEASE"
+            echo "is_latest=$IS_LATEST"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Verify tag is available and create local tag
-        if: github.event_name == 'workflow_dispatch'
+      - name: Prepare local release tag
+        id: tag_state
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.tag.outputs.sha }}
           TAG: ${{ steps.tag.outputs.value }}
         run: |
-          if OUT="$(gh api -i "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>&1)"; then
-            echo "Tag $TAG already exists on origin" >&2
-            exit 1
-          elif ! printf '%s\n' "$OUT" | grep -q 'HTTP/[0-9.]* 404'; then
-            echo "Failed to check whether tag $TAG exists:" >&2
-            printf '%s\n' "$OUT" >&2
-            exit 1
+          REF="refs/tags/$TAG"
+          if git show-ref --verify --quiet "$REF"; then
+            TAG_SHA="$(git rev-parse --verify "$REF^{commit}")"
+            if [[ "$TAG_SHA" != "$SHA" ]]; then
+              echo "Tag $TAG points to $TAG_SHA, not $SHA" >&2
+              exit 1
+            fi
+            echo "Reusing tag $TAG at $SHA"
+          else
+            git tag "$TAG" "$SHA"
+            echo "create=true" >> "$GITHUB_OUTPUT"
           fi
-
-          git tag "$TAG" "$(git rev-parse HEAD)"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
 
-      - name: Verify GoReleaser build before tagging
-        if: github.event_name == 'workflow_dispatch' && !inputs.draft
+      - name: Build release artifacts with GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
@@ -121,47 +117,132 @@ jobs:
           GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.value }}
 
       - name: Push release tag
-        if: github.event_name == 'workflow_dispatch' && !inputs.draft
+        if: ${{ steps.tag_state.outputs.create == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.value }}
+          SHA: ${{ steps.tag.outputs.sha }}
         run: |
-          SHA="$(git rev-parse HEAD)"
           gh api "repos/$GITHUB_REPOSITORY/git/refs" \
             -f "ref=refs/tags/$TAG" \
             -f "sha=$SHA" >/dev/null
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.20.3
-          # Draft -rc releases first so they never publish as stable before gh marks them prerelease
-          args: release --clean --skip=validate${{ (inputs.draft || steps.tag.outputs.is_prerelease == 'true') && ' --draft' || '' }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.value }}
-          MAKE_LATEST: ${{ steps.tag.outputs.is_prerelease != 'true' && (github.event_name != 'workflow_dispatch' || inputs.is_latest_release) }}
-
-      - name: Mark GitHub prerelease
-        if: steps.tag.outputs.is_prerelease == 'true'
+      - name: Publish or update GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.value }}
-          IS_DRAFT: ${{ inputs.draft }}
+          SHA: ${{ steps.tag.outputs.sha }}
+          IS_PRERELEASE: ${{ steps.tag.outputs.is_prerelease }}
+          IS_LATEST: ${{ steps.tag.outputs.is_latest }}
         run: |
-          ARGS=(--prerelease --latest=false)
-          if [ "$IS_DRAFT" != "true" ]; then
-            ARGS+=(--draft=false)
+          set -o pipefail
+          shopt -s nullglob
+          cd dist
+          ARCHIVES=(*.tar.gz)
+          SUMS=(SHA256SUMS-*.txt)
+          if [ "${#ARCHIVES[@]}" -ne 4 ] || [ "${#SUMS[@]}" -ne 1 ]; then
+            echo "Expected four archives and one SHA256SUMS file in dist/" >&2
+            exit 1
           fi
+          ASSETS=("${ARCHIVES[@]}" "${SUMS[@]}")
 
-          for attempt in 1 2 3 4 5; do
-            if gh release edit "$TAG" -R "$GITHUB_REPOSITORY" "${ARGS[@]}"; then
-              exit 0
+          if OUT="$(gh api -i "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1)"; then
+            EXISTING="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            MISSING=()
+            RETAINED=()
+            mkdir candidate
+            for asset in "${ASSETS[@]}"; do
+              if grep -Fxq "$asset" <<< "$EXISTING"; then
+                RETAINED+=(--pattern "$asset")
+              else
+                MISSING+=("$asset")
+                ln "$asset" candidate/
+              fi
+            done
+            if [ "${#RETAINED[@]}" -gt 0 ]; then
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir candidate "${RETAINED[@]}"
             fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "Failed to mark $TAG as prerelease after 5 attempts" >&2
+
+            # Verify the exact set that would be published, including any older archives.
+            if ! (cd candidate && sha256sum "${ARCHIVES[@]}" | cmp - "${SUMS[0]}"); then
+              echo "Archives do not match ${SUMS[0]}. Restore the original assets or use a new tag." >&2
               exit 1
             fi
-            sleep 3
-          done
+            if [ "${#MISSING[@]}" -gt 0 ]; then
+              gh release upload "$TAG" "${MISSING[@]}" -R "$GITHUB_REPOSITORY"
+            fi
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" \
+              --prerelease="$IS_PRERELEASE" \
+              --latest="$IS_LATEST"
+          elif [[ "${OUT%%$'\n'*}" =~ ^HTTP/[0-9.]+[[:space:]]404([[:space:]]|$) ]]; then
+            gh release create "$TAG" "${ASSETS[@]}" \
+              -R "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes "" \
+              --target "$SHA" \
+              --prerelease="$IS_PRERELEASE" \
+              --latest="$IS_LATEST"
+          else
+            echo "Failed to query existing release for $TAG:" >&2
+            printf '%s\n' "$OUT" >&2
+            exit 1
+          fi
+
+  docker:
+    name: Publish Docker Image
+    needs: [release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push container image to GHCR
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image tags
+        id: meta
+        env:
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+          IS_LATEST: ${{ needs.release.outputs.is_latest }}
+        run: |
+          IMAGE="ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE}:${TAG}"
+            if [ "$IS_LATEST" = "true" ]; then
+              echo "${IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            VERSION=${{ needs.release.outputs.tag }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.release.outputs.tag }}
+            org.opencontainers.image.revision=${{ needs.release.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0

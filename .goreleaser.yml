@@ -18,7 +18,6 @@ builds:
     goos:
       - linux
       - darwin
-      - windows
     goarch:
       - amd64
       - arm64
@@ -35,15 +34,24 @@ archives:
     name_template: 'cosmovisor-{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}-{{ .Os }}-{{ .Arch }}'
     formats:
       - tar.gz
-    format_overrides:
-      - goos: windows
-        formats:
-          - zip
+    builds_info:
+      owner: root
+      group: root
+      mode: 0755
+      mtime: '{{ .CommitDate }}'
     files:
-      - LICENSE
-      - NOTICE
-      - README.md
-      - CHANGELOG.md
+      - src: LICENSE
+        info: &doc_info
+          owner: root
+          group: root
+          mode: 0644
+          mtime: '{{ .CommitDate }}'
+      - src: NOTICE
+        info: *doc_info
+      - src: README.md
+        info: *doc_info
+      - src: CHANGELOG.md
+        info: *doc_info
 
 checksum:
   name_template: 'SHA256SUMS-cosmovisor-{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}.txt'
@@ -54,10 +62,10 @@ snapshot:
 
 release:
   disable: false
-  replace_existing_draft: true
+  mode: keep-existing
+  replace_existing_artifacts: true
   name_template: "{{ .Tag }}"
   target_commitish: "{{ .FullCommit }}"
-  make_latest: '{{ if eq (envOrDefault "MAKE_LATEST" "true") "true" }}true{{ else }}false{{ end }}'
 
 changelog:
   disable: true
