@@ -152,6 +152,7 @@ formatters:
         - default
         - prefix(cosmossdk.io)
         - prefix(github.com/cosmos/cosmos-sdk)
+        - prefix(github.com/xrplevm/xrplevm-cosmovisor)
       custom-order: true
     gofumpt:
       extra:
