@@ -429,7 +429,7 @@ func newGetterClient(ctx context.Context, mode getter.ClientMode, src, dst strin
 	}
 
 	getters := map[string]getter.Getter{
-		"file":  new(getter.FileGetter),
+		"file":  &getter.FileGetter{Copy: mode == getter.ClientModeFile},
 		"git":   &getter.GitGetter{Timeout: downloadMaxDuration},
 		"gcs":   &getter.GCSGetter{Timeout: downloadMaxDuration},
 		"hg":    &getter.HgGetter{Timeout: downloadMaxDuration},
@@ -442,6 +442,7 @@ func newGetterClient(ctx context.Context, mode getter.ClientMode, src, dst strin
 		Ctx:             ctx,
 		Mode:            mode,
 		DisableSymlinks: true,
+		Umask:           0o022,
 		Src:             src,
 		Dst:             dst,
 		Pwd:             dst,

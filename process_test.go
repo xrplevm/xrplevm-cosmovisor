@@ -296,9 +296,9 @@ func TestLaunchProcessStop(t *testing.T) {
 			appPreUpgradeBin: "#!/bin/sh\n" +
 				"if [ \"$1\" = pre-upgrade ]; then\n" +
 				"    trap 'kill $child 2>/dev/null; exit 1' TERM\n" +
-				"    echo $$ > \"$DAEMON_HOME/pre-upgrade-started\"\n" +
 				"    sleep 4 &\n" +
 				"    child=$!\n" +
+				"    echo $$ > \"$DAEMON_HOME/pre-upgrade-started.tmp\" && mv \"$DAEMON_HOME/pre-upgrade-started.tmp\" \"$DAEMON_HOME/pre-upgrade-started\"\n" +
 				"    wait $child\n" +
 				"    exit 0\n" +
 				"fi\n" +

@@ -224,6 +224,16 @@ func (s *upgradeTestSuite) TestUpgradeBinary() {
 	emptyFile := filepath.Join(s.T().TempDir(), "autod")
 	s.Require().NoError(os.WriteFile(emptyFile, nil, 0o600))
 
+	rawBinBytes, err := os.ReadFile(filepath.Join(workDir, "testdata/repo/raw_binary/autod"))
+	s.Require().NoError(err)
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, err = gzw.Write(rawBinBytes)
+	s.Require().NoError(err)
+	s.Require().NoError(gzw.Close())
+	gzFile := filepath.Join(s.T().TempDir(), "autod.gz")
+	s.Require().NoError(os.WriteFile(gzFile, gzBuf.Bytes(), 0o600))
+
 	cases := map[string]struct {
 		url              string
 		mustHaveChecksum bool
@@ -287,6 +297,12 @@ func (s *upgradeTestSuite) TestUpgradeBinary() {
 			url:         workDir + "/testdata/repo/bad_dir/autod?checksum=sha256:73e2bd6cbb99261733caf137015d5cc58e3f96248d8b01da68be8564989dd906",
 			canDownload: false,
 		},
+		"get gzipped binary without world-writable permissions": {
+			url:             gzFile,
+			canDownload:     true,
+			validBinary:     true,
+			installedBinary: workDir + "/testdata/repo/raw_binary/autod",
+		},
 		"get empty file with valid checksum": {
 			url:         emptyFile + "?checksum=sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 			canDownload: false,
@@ -335,6 +351,11 @@ func (s *upgradeTestSuite) TestUpgradeBinary() {
 			upgradeDir, err := os.Stat(cfg.UpgradeDir(plan.Name))
 			s.Require().NoError(err)
 			s.Require().Equal(os.FileMode(0o755), upgradeDir.Mode().Perm())
+
+			binInfo, err := os.Lstat(cfg.UpgradeBin(plan.Name))
+			s.Require().NoError(err)
+			s.Require().True(binInfo.Mode().IsRegular(), "installed binary must be a regular file, got mode %v", binInfo.Mode())
+			s.Require().Zero(binInfo.Mode().Perm() & 0o022)
 
 			expected, err := os.ReadFile(tc.installedBinary)
 			s.Require().NoError(err)

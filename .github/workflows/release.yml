@@ -164,7 +164,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.value }}
-          MAKE_LATEST: ${{ steps.tag.outputs.is_latest }}
 
       - name: Finalize GitHub release
         if: ${{ !inputs.draft || steps.tag.outputs.is_prerelease == 'true' }}

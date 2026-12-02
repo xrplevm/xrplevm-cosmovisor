@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -509,13 +510,15 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
 	return os.Rename(tmpPath, path)
 }
 
+var atomicSymlinkSeq atomic.Uint64
+
 func atomicSymlink(linkPath, target string) error {
 	if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink == 0 {
 		return fmt.Errorf("%s already exists and is not a symlink: %w", linkPath, os.ErrExist)
 	}
 	tmpPath := filepath.Join(
 		filepath.Dir(linkPath),
-		fmt.Sprintf(".%s.tmp.%d.%d", filepath.Base(linkPath), os.Getpid(), time.Now().UnixNano()),
+		fmt.Sprintf(".%s.tmp.%d.%d.%d", filepath.Base(linkPath), os.Getpid(), time.Now().UnixNano(), atomicSymlinkSeq.Add(1)),
 	)
 	if err := os.Symlink(target, tmpPath); err != nil {
 		return err
