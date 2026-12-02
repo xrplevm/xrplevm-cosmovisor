@@ -1,9 +1,6 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       commit_branch:
@@ -47,13 +44,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_branch || github.ref }}
+          ref: ${{ inputs.commit_branch }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
 
       - name: Verify commit is on main
-        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -67,16 +63,10 @@ jobs:
       - name: Resolve and validate release tag
         id: tag
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_IS_LATEST: ${{ inputs.is_latest_release }}
-          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$REF_NAME"
-          fi
+          TAG="$INPUT_TAG"
 
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "Invalid tag: $TAG (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
@@ -92,7 +82,7 @@ jobs:
 
           if [ "$IS_PRERELEASE" = "true" ]; then
             IS_LATEST="false"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_IS_LATEST" != "true" ]; then
+          elif [ "$INPUT_IS_LATEST" != "true" ]; then
             IS_LATEST="false"
           else
             IS_LATEST="true"
@@ -105,22 +95,24 @@ jobs:
             echo "sha=$(git rev-parse HEAD)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify tag is available and create local tag
-        if: github.event_name == 'workflow_dispatch'
+      - name: Prepare local release tag
+        id: tag_state
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.tag.outputs.sha }}
           TAG: ${{ steps.tag.outputs.value }}
         run: |
-          if OUT="$(gh api -i "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>&1)"; then
-            echo "Tag $TAG already exists on origin" >&2
-            exit 1
-          elif [[ ! "${OUT%%$'\n'*}" =~ ^HTTP/[0-9.]+[[:space:]]404([[:space:]]|$) ]]; then
-            echo "Failed to check whether tag $TAG exists:" >&2
-            printf '%s\n' "$OUT" >&2
-            exit 1
+          REF="refs/tags/$TAG"
+          if git show-ref --verify --quiet "$REF"; then
+            TAG_SHA="$(git rev-parse --verify "$REF^{commit}")"
+            if [[ "$TAG_SHA" != "$SHA" ]]; then
+              echo "Tag $TAG points to $TAG_SHA, not $SHA" >&2
+              exit 1
+            fi
+            echo "Reusing tag $TAG at $SHA"
+          else
+            git tag "$TAG" "$SHA"
+            echo "create=true" >> "$GITHUB_OUTPUT"
           fi
-
-          git tag "$TAG" "$(git rev-parse HEAD)"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -128,7 +120,7 @@ jobs:
           cache: false
 
       - name: Verify GoReleaser build before tagging
-        if: github.event_name == 'workflow_dispatch' && !inputs.draft
+        if: ${{ !inputs.draft && steps.tag_state.outputs.create == 'true' }}
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
@@ -138,12 +130,12 @@ jobs:
           GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.value }}
 
       - name: Push release tag
-        if: github.event_name == 'workflow_dispatch' && !inputs.draft
+        if: ${{ !inputs.draft && steps.tag_state.outputs.create == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.value }}
+          SHA: ${{ steps.tag.outputs.sha }}
         run: |
-          SHA="$(git rev-parse HEAD)"
           gh api "repos/$GITHUB_REPOSITORY/git/refs" \
             -f "ref=refs/tags/$TAG" \
             -f "sha=$SHA" >/dev/null
@@ -186,7 +178,7 @@ jobs:
   docker:
     name: Publish Docker Image
     needs: [release]
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.draft }}
+    if: ${{ !inputs.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

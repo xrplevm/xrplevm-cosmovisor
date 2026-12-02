@@ -49,13 +49,7 @@ Releases are tagged using the format `vA.B.C-xrplevm.N` (e.g. `v1.7.3-xrplevm.1`
 
 You can download prebuilt binaries from the [GitHub releases](https://github.com/xrplevm/xrplevm-cosmovisor/releases).
 
-To install the latest version of `cosmovisor`, run the following command:
-
-```shell
-go install github.com/xrplevm/xrplevm-cosmovisor/cmd/cosmovisor@latest
-```
-
-To install a specific version, you can specify the version tag:
+To install with Go, specify a release tag:
 
 ```shell
 go install github.com/xrplevm/xrplevm-cosmovisor/cmd/cosmovisor@v1.7.3-xrplevm.1
@@ -286,6 +280,11 @@ When `cosmovisor` is triggered to download the new binary, `cosmovisor` will par
 
 Note that for this mechanism to provide strong security guarantees, all URLs should include a SHA 256/512 checksum. This ensures that no false binary is run, even if someone hacks the server or hijacks the DNS. `go-getter` will always ensure the downloaded file matches the checksum if it is provided. `go-getter` will also handle unpacking archives into directories (in this case the download link should point to a `zip` file of all data in the `bin` directory).
 
+Two limits to know about:
+
+* If the download URL points to a local directory (no scheme or `file://`), `cosmovisor` copies only the daemon binary (`bin/<daemon>` or `<daemon>`) into `upgrades/<name>`. Other files in that directory, such as shared libraries or hook scripts, are not copied. Use an archive URL, or install the upgrade by hand, if the upgrade needs them.
+* `SIGTERM` and `SIGQUIT` cancel the download, but archive extraction is not interrupted: `cosmovisor` stops after the extraction ends. If the process is force-killed meanwhile, a `upgrades/%download-*` directory can remain. A later install attempt removes staging directories that are older than 11 minutes.
+
 To properly create a sha256 checksum on linux, you can use the `sha256sum` utility. For example:
 
 ```shell
@@ -305,7 +304,7 @@ At each attempt, `cosmovisor`:
 1. Uses `upgrades/<name>/bin/$DAEMON_NAME` if it is a regular, non-empty file.
 2. Otherwise, if `DAEMON_ALLOW_DOWNLOAD_BINARIES=true` and `upgrades/<name>` does not exist, fetches the upgrade info and downloads the binary in a single pass into a unique `upgrades/%download-*` directory, moving it atomically to `upgrades/<name>` only after download, checksum verification, and non-empty checks succeed.
 
-While waiting, `cosmovisor` logs a warning on the first failure, whenever the failure reason changes, and at most once per minute while unchanged. Stalled HTTP headers or response bodies time out and retry cleanly, and `SIGTERM`/`SIGQUIT` cancels the wait and cleans staging immediately.
+While waiting, `cosmovisor` logs a warning on the first failure, whenever the failure reason changes, and at most once per minute while unchanged. Stalled HTTP headers or response bodies time out and retry cleanly, and `SIGTERM`/`SIGQUIT` cancels the wait and cleans staging. A download in progress stops at once. An archive extraction in progress finishes first (see [Auto-Download](#auto-download)).
 
 To place a binary manually during a wait, copy to a temporary file on the same filesystem and move it atomically into place (or use `cosmovisor add-upgrade`, which writes atomically):
 
