@@ -300,6 +300,9 @@ func (fw *fileWatcher) dbBackend() (dbm.BackendType, error) {
 	cmd.WaitDelay = time.Second
 	result, err := cmd.Output()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("query db_backend: %w", ctxErr)
+		}
 		result = []byte("goleveldb") // set default value, old version may not have config command
 	}
 	backend, err := parseDBBackend(result)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -184,25 +185,77 @@ func TestFileWatcherStatusHeightTimesOut(t *testing.T) {
 }
 
 func TestFileWatcherDBBackend(t *testing.T) {
+	cases := []struct {
+		name      string
+		script    string
+		expect    dbm.BackendType
+		expectErr string
+	}{
+		{
+			name:   "pebbledb with stderr warning",
+			script: "#!/bin/sh\necho 'WARN deprecated flag' >&2\necho '\"pebbledb\"'\n",
+			expect: dbm.BackendType("pebbledb"),
+		},
+		{
+			name:   "non-zero exit falls back to goleveldb",
+			script: "#!/bin/sh\necho 'unknown command' >&2\nexit 1\n",
+			expect: dbm.BackendType("goleveldb"),
+		},
+		{
+			name:      "invalid stdout returns parse error",
+			script:    "#!/bin/sh\necho '\"unterminated'\n",
+			expectErr: "parse db_backend output",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			bin := filepath.Join(home, "dummyd")
+			require.NoError(t, os.WriteFile(bin, []byte(tc.script), 0o600))
+			require.NoError(t, os.Chmod(bin, 0o700))
+
+			fw := &fileWatcher{
+				daemonHome: home,
+				currentBin: bin,
+				interval:   time.Hour,
+				cancel:     make(chan bool),
+				ticker:     time.NewTicker(time.Hour),
+			}
+			fw.MonitorUpdate(upgradetypes.Plan{})
+			fw.Stop()
+
+			got, err := fw.dbBackend()
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expect, got)
+		})
+	}
+}
+
+func TestFileWatcherDBBackendTimesOut(t *testing.T) {
+	orig := statusProbeTimeout
+	statusProbeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { statusProbeTimeout = orig })
+
 	home := t.TempDir()
 	bin := filepath.Join(home, "dummyd")
-	script := "#!/bin/sh\necho 'WARN deprecated flag' >&2\necho '\"pebbledb\"'\n"
-	require.NoError(t, os.WriteFile(bin, []byte(script), 0o600))
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 60\n"), 0o600))
 	require.NoError(t, os.Chmod(bin, 0o700))
 
 	fw := &fileWatcher{
 		daemonHome: home,
 		currentBin: bin,
-		interval:   time.Hour,
 		cancel:     make(chan bool),
-		ticker:     time.NewTicker(time.Hour),
 	}
-	fw.MonitorUpdate(upgradetypes.Plan{})
-	fw.Stop()
 
-	got, err := fw.dbBackend()
-	require.NoError(t, err)
-	require.Equal(t, dbm.BackendType("pebbledb"), got)
+	start := time.Now()
+	_, err := fw.dbBackend()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 2*time.Second)
 }
 
 func TestFileWatcherOnlineCheckAbortsWhenStopped(t *testing.T) {
@@ -275,6 +328,49 @@ func TestFileWatcherPartialUpgradeInfoDoesNotPanic(t *testing.T) {
 	require.NoError(t, os.Chtimes(upgradeFile, future, future))
 	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
 	require.Equal(t, "chain2", fw.currentInfo.Name)
+}
+
+func TestFileWatcherEmptyUpgradeInfoRetry(t *testing.T) {
+	upgradeFile := filepath.Join(t.TempDir(), "upgrade-info.json")
+	require.NoError(t, os.WriteFile(upgradeFile, nil, 0o600))
+
+	fw := &fileWatcher{
+		filename: upgradeFile,
+		interval: time.Millisecond,
+		cancel:   make(chan bool),
+		ticker:   time.NewTicker(time.Millisecond),
+	}
+	defer fw.ticker.Stop()
+
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(ready)
+		time.Sleep(2 * time.Millisecond)
+		done <- os.WriteFile(upgradeFile, []byte(`{"name":"chain2","height":49}`), 0o600)
+	}()
+	<-ready
+
+	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	require.NoError(t, <-done)
+	require.Equal(t, "chain2", fw.currentInfo.Name)
+}
+
+func TestFileWatcherStatErrorDoesNotPanic(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
+
+	fw := &fileWatcher{
+		filename: filepath.Join(notADir, "upgrade-info.json"),
+		interval: time.Millisecond,
+		cancel:   make(chan bool),
+		ticker:   time.NewTicker(time.Millisecond),
+	}
+	defer fw.ticker.Stop()
+
+	require.NotPanics(t, func() {
+		require.False(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	})
 }
 
 func TestWaitForUpgradeOrExitAwaitsKilledProcess(t *testing.T) {
@@ -592,4 +688,59 @@ func TestRunStepCommandWaitDelay(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "runStepCommand did not respect WaitDelay when grandchild kept stdout open")
 	}
+}
+
+func TestRunStepCommandKillsTermIgnoringProcessGroup(t *testing.T) {
+	orig := stepCommandWaitDelay
+	stepCommandWaitDelay = 100 * time.Millisecond
+	t.Cleanup(func() { stepCommandWaitDelay = orig })
+
+	dir := t.TempDir()
+	readyFile := filepath.Join(dir, "ready")
+	grandchildPidFile := filepath.Join(dir, "gc.pid")
+	scriptPath := filepath.Join(dir, "hook.sh")
+	script := fmt.Sprintf("#!/bin/sh\ntrap '' TERM\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > %q\ntouch %q\nwait\n", grandchildPidFile, readyFile)
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(scriptPath, 0o700))
+
+	t.Cleanup(func() {
+		if bz, err := os.ReadFile(grandchildPidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(bz))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := runStepCommand(ctx, dir, scriptPath)
+		errCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(readyFile)
+		return err == nil
+	}, 5*time.Second, 5*time.Millisecond)
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, context.Canceled)
+		require.Less(t, time.Since(start), 2*time.Second)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "runStepCommand did not return after cancel and WaitDelay")
+	}
+
+	bz, err := os.ReadFile(grandchildPidFile)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(bz)))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return syscall.Kill(pid, 0) == syscall.ESRCH
+	}, 500*time.Millisecond, 10*time.Millisecond, "SIGTERM-ignoring child process group must be killed")
 }
