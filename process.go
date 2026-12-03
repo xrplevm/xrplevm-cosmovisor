@@ -691,9 +691,23 @@ func runStepCommand(ctx context.Context, dir, name string, args ...string) ([]by
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Cancel = func() error { return cmd.Process.Signal(stopSignalFromContext(ctx)) }
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		sig, ok := stopSignalFromContext(ctx).(syscall.Signal)
+		if !ok {
+			sig = syscall.SIGTERM
+		}
+		err := syscall.Kill(-cmd.Process.Pid, sig)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.WaitDelay = stepCommandWaitDelay
 	out, err := cmd.Output()
+	if cmd.Process != nil && errors.Is(err, exec.ErrWaitDelay) {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}

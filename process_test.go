@@ -280,6 +280,7 @@ func TestHelperRunLauncher(t *testing.T) {
 func TestLaunchProcessStop(t *testing.T) {
 	for name, tc := range map[string]struct {
 		hook             string
+		hookScript       string
 		marker           string
 		shutdownGrace    string
 		group            bool
@@ -287,9 +288,18 @@ func TestLaunchProcessStop(t *testing.T) {
 		appPreUpgradeBin string
 		env              []string
 	}{
-		"group":        {group: true},
-		"interrupt":    {sig: syscall.SIGINT},
-		"pre-upgrade":  {hook: "preupgrade.sh", marker: "hook-started"},
+		"group":       {group: true},
+		"interrupt":   {sig: syscall.SIGINT},
+		"pre-upgrade": {hook: "preupgrade.sh", marker: "hook-started"},
+		"pre-upgrade-child": {
+			hook:   "preupgrade-child.sh",
+			marker: "hook-child-started",
+			hookScript: "#!/bin/sh\n" +
+				"sleep 30 &\n" +
+				"child=$!\n" +
+				"echo \"$child\" > \"$DAEMON_HOME/hook-child-started.tmp\" && mv \"$DAEMON_HOME/hook-child-started.tmp\" \"$DAEMON_HOME/hook-child-started\"\n" +
+				"wait \"$child\"\n",
+		},
 		"upgrade-halt": {marker: "shutdown-started", shutdownGrace: "5s"},
 		"app-pre-upgrade": {
 			marker: "pre-upgrade-started",
@@ -308,6 +318,9 @@ func TestLaunchProcessStop(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			home := copyTestData(t, filepath.Join(workDir, "testdata", "stop"))
+			if tc.hookScript != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(home, "cosmovisor", tc.hook), []byte(tc.hookScript), 0o600))
+			}
 			if tc.appPreUpgradeBin != "" {
 				require.NoError(t, os.WriteFile(filepath.Join(home, "cosmovisor", "upgrades", "chain2", "bin", "dummyd"), []byte(tc.appPreUpgradeBin), 0o600))
 				require.NoError(t, os.WriteFile(filepath.Join(home, "data", "upgrade-info.json"), []byte(`{"name":"chain2","height":10}`), 0o600))

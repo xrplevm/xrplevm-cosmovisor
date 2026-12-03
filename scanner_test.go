@@ -184,25 +184,55 @@ func TestFileWatcherStatusHeightTimesOut(t *testing.T) {
 }
 
 func TestFileWatcherDBBackend(t *testing.T) {
-	home := t.TempDir()
-	bin := filepath.Join(home, "dummyd")
-	script := "#!/bin/sh\necho 'WARN deprecated flag' >&2\necho '\"pebbledb\"'\n"
-	require.NoError(t, os.WriteFile(bin, []byte(script), 0o600))
-	require.NoError(t, os.Chmod(bin, 0o700))
-
-	fw := &fileWatcher{
-		daemonHome: home,
-		currentBin: bin,
-		interval:   time.Hour,
-		cancel:     make(chan bool),
-		ticker:     time.NewTicker(time.Hour),
+	cases := []struct {
+		name      string
+		script    string
+		expect    dbm.BackendType
+		expectErr string
+	}{
+		{
+			name:   "pebbledb with stderr warning",
+			script: "#!/bin/sh\necho 'WARN deprecated flag' >&2\necho '\"pebbledb\"'\n",
+			expect: dbm.BackendType("pebbledb"),
+		},
+		{
+			name:   "non-zero exit falls back to goleveldb",
+			script: "#!/bin/sh\necho 'unknown command' >&2\nexit 1\n",
+			expect: dbm.BackendType("goleveldb"),
+		},
+		{
+			name:      "invalid stdout returns parse error",
+			script:    "#!/bin/sh\necho '\"unterminated'\n",
+			expectErr: "parse db_backend output",
+		},
 	}
-	fw.MonitorUpdate(upgradetypes.Plan{})
-	fw.Stop()
 
-	got, err := fw.dbBackend()
-	require.NoError(t, err)
-	require.Equal(t, dbm.BackendType("pebbledb"), got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			bin := filepath.Join(home, "dummyd")
+			require.NoError(t, os.WriteFile(bin, []byte(tc.script), 0o600))
+			require.NoError(t, os.Chmod(bin, 0o700))
+
+			fw := &fileWatcher{
+				daemonHome: home,
+				currentBin: bin,
+				interval:   time.Hour,
+				cancel:     make(chan bool),
+				ticker:     time.NewTicker(time.Hour),
+			}
+			fw.MonitorUpdate(upgradetypes.Plan{})
+			fw.Stop()
+
+			got, err := fw.dbBackend()
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expect, got)
+		})
+	}
 }
 
 func TestFileWatcherOnlineCheckAbortsWhenStopped(t *testing.T) {
@@ -275,6 +305,49 @@ func TestFileWatcherPartialUpgradeInfoDoesNotPanic(t *testing.T) {
 	require.NoError(t, os.Chtimes(upgradeFile, future, future))
 	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
 	require.Equal(t, "chain2", fw.currentInfo.Name)
+}
+
+func TestFileWatcherEmptyUpgradeInfoRetry(t *testing.T) {
+	upgradeFile := filepath.Join(t.TempDir(), "upgrade-info.json")
+	require.NoError(t, os.WriteFile(upgradeFile, nil, 0o600))
+
+	fw := &fileWatcher{
+		filename: upgradeFile,
+		interval: time.Millisecond,
+		cancel:   make(chan bool),
+		ticker:   time.NewTicker(time.Millisecond),
+	}
+	defer fw.ticker.Stop()
+
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(ready)
+		time.Sleep(6 * time.Millisecond)
+		done <- os.WriteFile(upgradeFile, []byte(`{"name":"chain2","height":49}`), 0o600)
+	}()
+	<-ready
+
+	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	require.NoError(t, <-done)
+	require.Equal(t, "chain2", fw.currentInfo.Name)
+}
+
+func TestFileWatcherStatErrorDoesNotPanic(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
+
+	fw := &fileWatcher{
+		filename: filepath.Join(notADir, "upgrade-info.json"),
+		interval: time.Millisecond,
+		cancel:   make(chan bool),
+		ticker:   time.NewTicker(time.Millisecond),
+	}
+	defer fw.ticker.Stop()
+
+	require.NotPanics(t, func() {
+		require.False(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	})
 }
 
 func TestWaitForUpgradeOrExitAwaitsKilledProcess(t *testing.T) {
