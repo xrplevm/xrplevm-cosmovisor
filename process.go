@@ -705,7 +705,7 @@ func runStepCommand(ctx context.Context, dir, name string, args ...string) ([]by
 	}
 	cmd.WaitDelay = stepCommandWaitDelay
 	out, err := cmd.Output()
-	if cmd.Process != nil && errors.Is(err, exec.ErrWaitDelay) {
+	if cmd.Process != nil && (ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)) {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {

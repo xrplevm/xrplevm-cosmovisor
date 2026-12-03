@@ -52,7 +52,6 @@ release:
   replace_existing_draft: true
   name_template: "{{ .Tag }}"
   target_commitish: "{{ .FullCommit }}"
-  make_latest: '{{ if eq (envOrDefault "MAKE_LATEST" "true") "true" }}true{{ else }}false{{ end }}'
 
 changelog:
   disable: true

@@ -322,6 +322,13 @@ func copyLocalDirBinary(ctx context.Context, staging, target, daemonName string)
 
 func moveStagedBinary(src, target, daemonName string) error {
 	binDir := filepath.Dir(target)
+	if fi, err := os.Lstat(binDir); err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("staged bin path %q is not a directory", binDir)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("could not stat bin directory: %w", err)
+	}
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return fmt.Errorf("could not create bin directory: %w", err)
 	}

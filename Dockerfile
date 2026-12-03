@@ -35,6 +35,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /out/cosmovisor /usr/local/bin/cosmovisor
+COPY LICENSE NOTICE /usr/share/doc/cosmovisor/
 
 ENTRYPOINT ["cosmovisor"]
 CMD ["help"]

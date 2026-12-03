@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -563,6 +564,53 @@ func (s *upgradeTestSuite) TestUpgradeBinaryClearsStaleAndReadOnlyStagingDir() {
 	installed, err := os.ReadFile(cfg.UpgradeBin(plan.Name))
 	s.Require().NoError(err)
 	s.Require().Equal(roBin, installed)
+}
+
+func (s *upgradeTestSuite) TestUpgradeBinaryRejectsSymlinkedBinDir() {
+	if _, err := exec.LookPath("git"); err != nil {
+		s.T().Skip("git not available")
+	}
+
+	logger := log.NewTestLogger(s.T())
+	cfg := prepareConfig(
+		s.T(),
+		fmt.Sprintf("%s/%s", workDir, "testdata/download"),
+		cosmovisor.Config{
+			Name:                  "autod",
+			AllowDownloadBinaries: true,
+		},
+	)
+
+	externalDir := s.T().TempDir()
+	s.Require().NoError(os.Chmod(externalDir, 0o700))
+
+	repoDir := s.T().TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		s.Require().NoError(err, "git %v failed: %s", args, out)
+	}
+	runGit("init")
+	s.Require().NoError(os.Symlink(externalDir, filepath.Join(repoDir, "bin")))
+	rootBin := filepath.Join(repoDir, "autod")
+	s.Require().NoError(os.WriteFile(rootBin, []byte("#!/bin/sh\necho ok\n"), 0o600))
+	s.Require().NoError(os.Chmod(rootBin, 0o755))
+	runGit("add", "bin", "autod")
+	runGit("-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "init")
+
+	plan := upgradetypes.Plan{
+		Name: "amazonas",
+		Info: fmt.Sprintf(`{"binaries":{"%s": "git::file://%s"}}`, cosmovisor.OSArch(), repoDir),
+	}
+	err := cosmovisor.UpgradeBinary(logger, cfg, plan)
+	s.Require().ErrorContains(err, "is not a directory")
+	s.Require().Empty(s.upgradeDirNames(cfg))
+	s.Require().NoFileExists(filepath.Join(externalDir, "autod"))
+
+	info, err := os.Stat(externalDir)
+	s.Require().NoError(err)
+	s.Require().Equal(os.FileMode(0o700), info.Mode().Perm())
 }
 
 func (s *upgradeTestSuite) TestOsArch() {
