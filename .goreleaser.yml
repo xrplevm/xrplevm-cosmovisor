@@ -1,34 +1,58 @@
+version: 2
+
 project_name: cosmovisor
 
-release:
-  disable: false
-  name_template: "{{.Tag}}"
+git:
+  tag_sort: -creatordate
 
 before:
   hooks:
-    - go mod tidy
+    - go mod download
 
 builds:
-  - main: ./cmd/cosmovisor
+  - id: cosmovisor
+    main: ./cmd/cosmovisor
+    binary: cosmovisor
+    env:
+      - CGO_ENABLED=0
     goos:
       - linux
-      - windows
       - darwin
     goarch:
       - amd64
       - arm64
-    env:
-      - CGO_ENABLED=0
+    flags:
+      - -mod=readonly
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}
 
 archives:
-  - name_template: '{{ replace .Version "cosmovisor/" "cosmovisor-" }}-{{ .Os }}-{{ .Arch }}'
-    format_overrides:
-      - goos: windows
-        format: zip
+  - id: cosmovisor
+    ids:
+      - cosmovisor
+    name_template: 'cosmovisor-{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}-{{ .Os }}-{{ .Arch }}'
+    formats:
+      - tar.gz
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - CHANGELOG.md
 
 checksum:
-  name_template: 'SHA256SUMS-{{ replace .Version "cosmovisor/" "cosmovisor-" }}.txt'
+  name_template: 'SHA256SUMS-cosmovisor-{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}.txt'
   algorithm: sha256
 
+snapshot:
+  version_template: "SNAPSHOT-{{ .ShortCommit }}"
+
+release:
+  disable: false
+  mode: keep-existing
+  replace_existing_artifacts: true
+  name_template: "{{ .Tag }}"
+  target_commitish: "{{ .FullCommit }}"
+
 changelog:
-  skip: false
+  disable: true

@@ -32,13 +32,19 @@ func NewVersionCmd() *cobra.Command {
 	return versionCmd
 }
 
+var version string
+
 func getVersion() string {
-	version, ok := debug.ReadBuildInfo()
+	if v := strings.TrimSpace(version); v != "" {
+		return v
+	}
+
+	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		panic("failed to get cosmovisor version")
 	}
 
-	return strings.TrimSpace(version.Main.Version)
+	return strings.TrimSpace(info.Main.Version)
 }
 
 func printVersion(cmd *cobra.Command, args []string, noAppVersion bool) error {

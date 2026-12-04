@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -64,6 +65,121 @@ func loadBatchUpgradeFile(cfg *Config) ([]upgradetypes.Plan, error) {
 	return uInfos, nil
 }
 
+func sleepOrDone(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+type stopSignalKey struct{}
+
+type stopSignalState struct {
+	mu      sync.Mutex
+	sig     os.Signal
+	forward func(os.Signal)
+}
+
+func stopSignalFromContext(ctx context.Context) os.Signal {
+	if state, ok := ctx.Value(stopSignalKey{}).(*stopSignalState); ok {
+		state.mu.Lock()
+		sig := state.sig
+		state.mu.Unlock()
+		if sig != nil {
+			return sig
+		}
+	}
+	return syscall.SIGTERM
+}
+
+func setStopForwarder(ctx context.Context, fn func(os.Signal)) func() {
+	state, hasState := ctx.Value(stopSignalKey{}).(*stopSignalState)
+	if hasState {
+		state.mu.Lock()
+		state.forward = fn
+		sig := state.sig
+		state.mu.Unlock()
+		if sig != nil {
+			fn(sig)
+		}
+	}
+
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			if hasState {
+				state.mu.Lock()
+				hasSig := state.sig != nil
+				state.mu.Unlock()
+				if hasSig {
+					return
+				}
+			}
+			fn(syscall.SIGTERM)
+		case <-done:
+		}
+	}()
+
+	return func() {
+		if hasState {
+			state.mu.Lock()
+			state.forward = nil
+			state.mu.Unlock()
+		}
+		close(done)
+		<-watcherDone
+	}
+}
+
+// NotifyStopSignal returns a context canceled when SIGINT, SIGTERM, or SIGQUIT arrives, keeping
+// the signal handler active until the returned stop function is called.
+func NotifyStopSignal(parent context.Context) (context.Context, func()) {
+	state := &stopSignalState{}
+	ctx, cancel := context.WithCancel(context.WithValue(parent, stopSignalKey{}, state))
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGQUIT, syscall.SIGTERM)
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case sig := <-sigs:
+				state.mu.Lock()
+				state.sig = sig
+				fn := state.forward
+				cancel()
+				state.mu.Unlock()
+				if fn != nil {
+					fn(sig)
+				}
+			case <-parent.Done():
+				cancel()
+				return
+			case <-stopCh:
+				return
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	return ctx, func() {
+		stopOnce.Do(func() {
+			signal.Stop(sigs)
+			close(stopCh)
+			<-done
+			cancel()
+		})
+	}
+}
+
 // BatchUpgradeWatcher starts a watcher loop that swaps upgrade manifests at the correct
 // height, given the batch upgrade file. It watches the current state of the chain
 // via the websocket API.
@@ -109,7 +225,7 @@ pollLoop:
 			if grpcErr == nil {
 				break pollLoop
 			}
-			time.Sleep(time.Second)
+			sleepOrDone(ctx, time.Second)
 		}
 	}
 
@@ -128,18 +244,29 @@ pollLoop:
 					continue
 				}
 			}
+		case err, ok := <-watcher.Errors:
+			if ok {
+				logger.Warn("batch watcher error", "error", err)
+			}
 		case <-ctx.Done():
 			return
 		default:
 			if len(uInfos) == 0 {
 				// prevent spending extra CPU cycles
-				time.Sleep(time.Second)
+				sleepOrDone(ctx, time.Second)
 				continue
 			}
 			resp, err := client.GetLatestBlock(ctx, &cmtservice.GetLatestBlockRequest{})
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				logger.Warn("error getting latest block", "error", err)
-				time.Sleep(time.Second)
+				sleepOrDone(ctx, time.Second)
+				continue
+			}
+			if resp.SdkBlock == nil {
+				sleepOrDone(ctx, time.Second)
 				continue
 			}
 
@@ -152,7 +279,7 @@ pollLoop:
 					logger.Warn("error marshaling JSON for upgrade-info.json", "error", err, "upgrade", uInfos[0])
 					continue
 				}
-				if err := os.WriteFile(cfg.UpgradeInfoFilePath(), jsonBytes, 0o600); err != nil {
+				if err := AtomicWriteFile(cfg.UpgradeInfoFilePath(), jsonBytes, 0o600); err != nil {
 					logger.Warn("error writing upgrade-info.json", "error", err)
 					continue
 				}
@@ -163,7 +290,7 @@ pollLoop:
 					logger.Warn("error marshaling JSON for upgrade-info.json.batch", "error", err, "upgrades", uInfos)
 					continue
 				}
-				if err := os.WriteFile(cfg.UpgradeInfoBatchFilePath(), jsonBytes, 0o600); err != nil {
+				if err := AtomicWriteFile(cfg.UpgradeInfoBatchFilePath(), jsonBytes, 0o600); err != nil {
 					logger.Warn("error writing upgrade-info.json.batch", "error", err)
 					// remove the upgrade-info.json.batch file to avoid non-deterministic behavior
 					err := os.Remove(cfg.UpgradeInfoBatchFilePath())
@@ -177,7 +304,7 @@ pollLoop:
 			}
 
 			// Add a small delay to avoid hammering the gRPC endpoint
-			time.Sleep(time.Second)
+			sleepOrDone(ctx, time.Second)
 		}
 	}
 }
@@ -186,15 +313,27 @@ pollLoop:
 // exits (either when it dies, or *after* a successful upgrade.) and the upgrade is finished.
 // Returns true if the upgrade request was detected and the upgrade process started.
 func (l Launcher) Run(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, error) {
+	ctx, stop := NotifyStopSignal(context.Background())
+	defer stop()
+	return l.RunContext(ctx, args, stdin, stdout, stderr)
+}
+
+// RunContext is like Run, using ctx for stop-signal cancellation across the app and upgrade steps.
+func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, error) {
+	if ctx.Err() != nil {
+		return false, nil
+	}
+
 	bin, err := l.cfg.CurrentBin()
 	if err != nil {
-		return false, fmt.Errorf("error creating symlink to genesis: %w", err)
+		return false, fmt.Errorf("error resolving current binary: %w", err)
 	}
 
 	if err := plan.EnsureBinary(bin); err != nil {
 		return false, fmt.Errorf("current binary is invalid: %w", err)
 	}
 
+	l.fw.currentBin = bin
 	l.logger.Info("running app", "path", bin, "args", args)
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = stdin
@@ -204,56 +343,86 @@ func (l Launcher) Run(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 		return false, fmt.Errorf("launching process %s %s failed: %w", bin, strings.Join(args, " "), err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	watcherCtx, cancelWatcher := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		BatchUpgradeWatcher(ctx, l.cfg, l.logger)
+		BatchUpgradeWatcher(watcherCtx, l.cfg, l.logger)
 	}()
-
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGQUIT, syscall.SIGTERM)
-	go func() {
-		sig := <-sigs
-		cancel()
+	defer func() {
+		cancelWatcher()
 		wg.Wait()
-		if err := cmd.Process.Signal(sig); err != nil {
-			l.logger.Error("terminated", "error", err, "bin", bin)
-			os.Exit(1)
-		}
 	}()
 
-	if needsUpdate, err := l.WaitForUpgradeOrExit(cmd); err != nil || !needsUpdate {
+	clearForward := setStopForwarder(ctx, func(sig os.Signal) {
+		cancelWatcher()
+		if err := cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			l.logger.Error("failed to forward stop signal to app", "signal", sig, "error", err, "bin", bin)
+		}
+	})
+
+	l.fw.appArgs = args
+	needsUpdate, err := l.waitForUpgradeOrExit(ctx, cmd)
+	clearForward()
+	cancelWatcher()
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		if needsUpdate {
+			l.logger.Info("stop requested, skipping upgrade")
+		}
+		return false, nil
+	}
+	if err != nil || !needsUpdate {
 		return false, err
 	}
 
-	if !IsSkipUpgradeHeight(args, l.fw.currentInfo) {
-		l.cfg.WaitRestartDelay()
-
-		if err := l.doBackup(); err != nil {
-			return false, err
+	if l.cfg.RestartDelay > 0 {
+		l.logger.Info("waiting before upgrade", "delay", l.cfg.RestartDelay)
+		sleepOrDone(ctx, l.cfg.RestartDelay)
+		if ctx.Err() != nil {
+			l.logger.Info("stop requested, skipping upgrade")
+			return false, nil
 		}
-
-		if err := l.doCustomPreUpgrade(); err != nil {
-			return false, err
-		}
-
-		if err := UpgradeBinary(l.logger, l.cfg, l.fw.currentInfo); err != nil {
-			return false, err
-		}
-
-		if err = l.doPreUpgrade(); err != nil {
-			return false, err
-		}
-
-		return true, nil
 	}
 
-	cancel()
-	wg.Wait()
+	if err := waitForUpgradeBinary(ctx, l.logger, l.cfg, l.fw.currentInfo); err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		return false, err
+	}
 
-	return false, nil
+	if err := l.doBackup(ctx); err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		return false, err
+	}
+
+	if err := l.doCustomPreUpgrade(ctx); err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		return false, err
+	}
+
+	if err := l.doPreUpgrade(ctx); err != nil {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		return false, err
+	}
+
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if err := l.cfg.SetCurrentUpgrade(l.fw.currentInfo); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // WaitForUpgradeOrExit checks upgrade plan file created by the app.
@@ -264,22 +433,30 @@ func (l Launcher) Run(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 // It returns (false, nil) if the process exited normally without triggering an upgrade. This is very unlikely
 // to happen with "start" but may happen with short-lived commands like `simd genesis export ...`
 func (l Launcher) WaitForUpgradeOrExit(cmd *exec.Cmd) (bool, error) {
+	return l.waitForUpgradeOrExit(context.Background(), cmd)
+}
+
+func (l Launcher) waitForUpgradeOrExit(ctx context.Context, cmd *exec.Cmd) (bool, error) {
 	currentUpgrade, err := l.cfg.UpgradeInfo()
 	if err != nil {
 		// upgrade info not found do nothing
 		currentUpgrade = upgradetypes.Plan{}
 	}
 
-	// Buffered so the goroutine can always deliver cmd.Wait()'s result and
-	// return: on the upgrade path below the select picks MonitorUpdate and
-	// never receives from cmdDone, which would otherwise leak this goroutine.
-	cmdDone := make(chan error, 1)
+	var cmdErr error
+	cmdDone := make(chan struct{})
 	go func() {
-		cmdDone <- cmd.Wait()
+		cmdErr = cmd.Wait()
+		close(cmdDone)
 	}()
 
 	select {
 	case <-l.fw.MonitorUpdate(currentUpgrade):
+		l.fw.Stop()
+		if ctx.Err() != nil {
+			<-cmdDone
+			return false, nil
+		}
 		// upgrade - kill the process and restart
 		l.logger.Info("daemon shutting down in an attempt to restart")
 
@@ -288,84 +465,257 @@ func (l Launcher) WaitForUpgradeOrExit(cmd *exec.Cmd) (bool, error) {
 			l.logger.Info("sent interrupt to app, waiting for exit")
 			_ = cmd.Process.Signal(syscall.SIGTERM)
 
-			// Wait app exit. Buffered so the goroutine can always deliver the
-			// process state and return: on the ShutdownGrace timeout below the
-			// select stops receiving from psChan, which would otherwise leak it.
-			psChan := make(chan *os.ProcessState, 1)
-			go func() {
-				pstate, _ := cmd.Process.Wait()
-				psChan <- pstate
-			}()
-
 			// Timeout and kill
 			select {
-			case <-psChan:
+			case <-cmdDone:
 				// Normal Exit
 				l.logger.Info("app exited normally")
 			case <-time.After(l.cfg.ShutdownGrace):
 				l.logger.Info("DAEMON_SHUTDOWN_GRACE exceeded, killing app")
 				// Kill after grace period
 				_ = cmd.Process.Kill()
+				<-cmdDone
 			}
 		} else {
 			// Default: Immediate app kill
 			_ = cmd.Process.Kill()
+			<-cmdDone
 		}
-	case err := <-cmdDone:
+	case <-cmdDone:
 		l.fw.Stop()
+		if ctx.Err() != nil {
+			return false, nil
+		}
 		// no error -> command exits normally (eg. short command like `gaiad version`)
-		if err == nil {
+		if cmdErr == nil {
 			return false, nil
 		}
 		// the app x/upgrade causes a panic and the app can die before the filewatcher finds the
 		// update, so we need to recheck update-info file.
 		if !l.fw.CheckUpdate(currentUpgrade) {
-			return false, err
+			return false, cmdErr
 		}
 	}
 	return true, nil
 }
 
-func (l Launcher) doBackup() error {
-	// take backup if `UNSAFE_SKIP_BACKUP` is not set.
-	if !l.cfg.UnsafeSkipBackup {
-		// check if upgrade-info.json is not empty.
-		var uInfo upgradetypes.Plan
-		upgradeInfoFile, err := os.ReadFile(l.cfg.UpgradeInfoFilePath())
-		if err != nil {
-			return fmt.Errorf("error while reading upgrade-info.json: %w", err)
-		}
+const backupTempDirPrefix = ".data-backup-tmp-"
 
-		if err = json.Unmarshal(upgradeInfoFile, &uInfo); err != nil {
+func uniqueBackupDir(base string, now time.Time) (string, error) {
+	baseName := fmt.Sprintf("data-backup-%d-%d-%d", now.Year(), now.Month(), now.Day())
+	dst := filepath.Join(base, baseName)
+	if _, err := os.Lstat(dst); os.IsNotExist(err) {
+		return dst, nil
+	} else if err != nil {
+		return "", err
+	}
+	stamped := filepath.Join(base, fmt.Sprintf("%s-%02d%02d%02d", baseName, now.Hour(), now.Minute(), now.Second()))
+	if _, err := os.Lstat(stamped); os.IsNotExist(err) {
+		return stamped, nil
+	} else if err != nil {
+		return "", err
+	}
+	for i := 1; ; i++ {
+		candidate := fmt.Sprintf("%s-%d", stamped, i)
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+}
+
+// Temporary trees can hold read-only directories, so each directory gets owner permissions first.
+func removeTreeInRoot(root *os.Root, name string, info fs.FileInfo) error {
+	if info.IsDir() {
+		err := fs.WalkDir(root.FS(), name, func(path string, d fs.DirEntry, err error) error {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if err := root.Chmod(path, 0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-
-		if uInfo.Name == "" {
-			return errors.New("upgrade-info.json is empty")
-		}
-
-		// a destination directory, Format YYYY-MM-DD
-		st := time.Now()
-		ymd := fmt.Sprintf("%d-%d-%d", st.Year(), st.Month(), st.Day())
-		dst := filepath.Join(l.cfg.DataBackupPath, fmt.Sprintf("data"+"-backup-%s", ymd))
-
-		l.logger.Info("starting to take backup of data directory", "backup start time", st)
-
-		// copy the $DAEMON_HOME/data to a backup dir
-		if err = copy.Copy(filepath.Join(l.cfg.Home, "data"), dst); err != nil {
-			return fmt.Errorf("error while taking data backup: %w", err)
-		}
-
-		// backup is done, lets check endtime to calculate total time taken for the backup process
-		et := time.Now()
-		l.logger.Info("backup completed", "backup saved at", dst, "backup completion time", et, "time taken to complete backup", et.Sub(st))
 	}
+	if err := root.RemoveAll(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func removePathInRoot(baseDir, name string) error {
+	root, err := os.OpenRoot(baseDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return removeTreeInRoot(root, name, info)
+}
+
+func removeStaleBackupTempDirs(base string) error {
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), backupTempDirPrefix) {
+			continue
+		}
+		info, err := root.Lstat(entry.Name())
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := removeTreeInRoot(root, entry.Name(), info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func (l Launcher) doBackup(ctx context.Context) error {
+	if l.cfg.UnsafeSkipBackup {
+		return nil
+	}
+
+	var uInfo upgradetypes.Plan
+	upgradeInfoFile, err := os.ReadFile(l.cfg.UpgradeInfoFilePath())
+	if err != nil {
+		return fmt.Errorf("error while reading upgrade-info.json: %w", err)
+	}
+
+	if err = json.Unmarshal(upgradeInfoFile, &uInfo); err != nil {
+		return err
+	}
+
+	if uInfo.Name == "" {
+		return errors.New("upgrade-info.json is empty")
+	}
+
+	if err := removeStaleBackupTempDirs(l.cfg.DataBackupPath); err != nil {
+		return fmt.Errorf("error while cleaning stale data backup dirs: %w", err)
+	}
+
+	st := time.Now()
+	dst, err := uniqueBackupDir(l.cfg.DataBackupPath, st)
+	if err != nil {
+		return fmt.Errorf("error while resolving data backup dir: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp(l.cfg.DataBackupPath, backupTempDirPrefix+"*")
+	if err != nil {
+		return fmt.Errorf("error while creating temp data backup dir: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = removePathInRoot(l.cfg.DataBackupPath, filepath.Base(tmpDir))
+		}
+	}()
+
+	l.logger.Info("starting to take backup of data directory", "backup start time", st)
+
+	err = copy.Copy(filepath.Join(l.cfg.Home, "data"), tmpDir, copy.Options{
+		CopyBufferSize: 1024 * 1024,
+		WrapReader: func(r io.Reader) io.Reader {
+			return ctxReader{ctx: ctx, r: r}
+		},
+		Skip: func(os.FileInfo, string, string) (bool, error) {
+			return false, ctx.Err()
+		},
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("error while taking data backup: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpDir, dst); err != nil {
+		return fmt.Errorf("error while finalizing data backup: %w", err)
+	}
+	committed = true
+
+	et := time.Now()
+	l.logger.Info("backup completed", "backup saved at", dst, "backup completion time", et, "time taken to complete backup", et.Sub(st))
 
 	return nil
 }
 
+var stepCommandWaitDelay = 5 * time.Second
+
+func runStepCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		sig, ok := stopSignalFromContext(ctx).(syscall.Signal)
+		if !ok {
+			sig = syscall.SIGTERM
+		}
+		err := syscall.Kill(-cmd.Process.Pid, sig)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = stepCommandWaitDelay
+	out, err := cmd.Output()
+	if cmd.Process != nil && (ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)) {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return out, err
+}
+
 // doCustomPreUpgrade executes the custom preupgrade script if provided.
-func (l Launcher) doCustomPreUpgrade() error {
+func (l Launcher) doCustomPreUpgrade(ctx context.Context) error {
 	if l.cfg.CustomPreUpgrade == "" {
 		return nil
 	}
@@ -411,9 +761,7 @@ func (l Launcher) doCustomPreUpgrade() error {
 	}
 
 	// Run preupgradeFile
-	cmd := exec.Command(preupgradeFile, upgradePlan.Name, fmt.Sprintf("%d", upgradePlan.Height))
-	cmd.Dir = l.cfg.Home
-	result, err := cmd.Output()
+	result, err := runStepCommand(ctx, l.cfg.Home, preupgradeFile, upgradePlan.Name, fmt.Sprintf("%d", upgradePlan.Height))
 	if err != nil {
 		return err
 	}
@@ -423,17 +771,17 @@ func (l Launcher) doCustomPreUpgrade() error {
 	return nil
 }
 
-// doPreUpgrade runs the pre-upgrade command defined by the application and handles respective error codes.
-// cfg contains the cosmovisor config from env var.
-// doPreUpgrade runs the new APP binary in order to process the upgrade (post-upgrade for cosmovisor).
-func (l *Launcher) doPreUpgrade() error {
+func (l *Launcher) doPreUpgrade(ctx context.Context) error {
 	counter := 0
 	for {
 		if counter > l.cfg.PreUpgradeMaxRetries {
 			return fmt.Errorf("pre-upgrade command failed. reached max attempt of retries - %d", l.cfg.PreUpgradeMaxRetries)
 		}
 
-		if err := l.executePreUpgradeCmd(); err != nil {
+		if err := l.executePreUpgradeCmd(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			counter++
 
 			var exitErr *exec.ExitError
@@ -442,13 +790,13 @@ func (l *Launcher) doPreUpgrade() error {
 				case 1:
 					l.logger.Info("pre-upgrade command does not exist. continuing the upgrade.")
 					return nil
-				case 30:
-					return fmt.Errorf("pre-upgrade command failed : %w", err)
 				case 31:
 					l.logger.Error("pre-upgrade command failed. retrying", "error", err, "attempt", counter)
 					continue
 				}
 			}
+
+			return fmt.Errorf("pre-upgrade command failed : %w", err)
 		}
 
 		l.logger.Info("pre-upgrade successful. continuing the upgrade.")
@@ -456,15 +804,8 @@ func (l *Launcher) doPreUpgrade() error {
 	}
 }
 
-// executePreUpgradeCmd runs the pre-upgrade command defined by the application
-// cfg contains the cosmovisor config from the env vars
-func (l *Launcher) executePreUpgradeCmd() error {
-	bin, err := l.cfg.CurrentBin()
-	if err != nil {
-		return fmt.Errorf("error while getting current binary path: %w", err)
-	}
-
-	result, err := exec.Command(bin, "pre-upgrade").Output()
+func (l *Launcher) executePreUpgradeCmd(ctx context.Context) error {
+	result, err := runStepCommand(ctx, "", l.cfg.UpgradeBin(l.fw.currentInfo.Name), "pre-upgrade")
 	if err != nil {
 		return err
 	}
@@ -473,39 +814,53 @@ func (l *Launcher) executePreUpgradeCmd() error {
 	return nil
 }
 
-// IsSkipUpgradeHeight checks if the pre-upgrade script must be run.
-// If the height in the upgrade plan matches any of the heights provided in --unsafe-skip-upgrades, the script is not run.
+// IsSkipUpgradeHeight checks if the upgrade plan must be ignored.
+// If the height in the upgrade plan matches any of the heights provided in --unsafe-skip-upgrades, the app skips
+// the upgrade and cosmovisor leaves the app running.
 func IsSkipUpgradeHeight(args []string, upgradeInfo upgradetypes.Plan) bool {
 	skipUpgradeHeights := UpgradeSkipHeights(args)
 	for _, h := range skipUpgradeHeights {
-		if h == int(upgradeInfo.Height) {
+		if int64(h) == upgradeInfo.Height {
 			return true
 		}
 	}
 	return false
 }
 
-// UpgradeSkipHeights gets all the heights provided when
-// simd start --unsafe-skip-upgrades <height1> <optional_height_2> ... <optional_height_N>
+// UpgradeSkipHeights gets all the heights provided via --unsafe-skip-upgrades
+// (space-separated, =value, comma-separated, or repeated flags).
 func UpgradeSkipHeights(args []string) []int {
-	var heights []int
-	for i, arg := range args {
-		if arg == fmt.Sprintf("--%s", FlagSkipUpgradeHeight) {
-			j := i + 1
-
-			for j < len(args) {
-				tArg := args[j]
-				if strings.HasPrefix(tArg, "-") {
-					break
-				}
-				h, err := strconv.Atoi(tArg)
-				if err == nil {
-					heights = append(heights, h)
-				}
-				j++
+	flag := fmt.Sprintf("--%s", FlagSkipUpgradeHeight)
+	flagPrefix := flag + "="
+	appendHeights := func(heights []int, val string) []int {
+		for _, part := range strings.Split(val, ",") {
+			if h, err := strconv.Atoi(part); err == nil {
+				heights = append(heights, h)
 			}
+		}
+		return heights
+	}
 
+	var heights []int
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
 			break
+		}
+		if val, ok := strings.CutPrefix(arg, flagPrefix); ok {
+			heights = appendHeights(heights, val)
+			continue
+		}
+		if arg != flag {
+			continue
+		}
+		for i+1 < len(args) {
+			nextArg := args[i+1]
+			if strings.HasPrefix(nextArg, "-") {
+				break
+			}
+			heights = appendHeights(heights, nextArg)
+			i++
 		}
 	}
 	return heights

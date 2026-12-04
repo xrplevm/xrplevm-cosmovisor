@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -33,9 +32,7 @@ func NewAddUpgradeCmd() *cobra.Command {
 func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgradeName, executablePath, upgradeInfoPath string) error {
 	logger := cfg.Logger(os.Stdout)
 
-	if !cfg.DisableRecase {
-		upgradeName = strings.ToLower(upgradeName)
-	}
+	upgradeName = cosmovisor.UpgradeName(upgradeName, cfg.DisableRecase)
 
 	if _, err := os.Stat(executablePath); err != nil {
 		if os.IsNotExist(err) {
@@ -57,7 +54,7 @@ func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgrade
 		return fmt.Errorf("failed to read binary: %w", err)
 	}
 
-	if err := saveOrAbort(cfg.UpgradeBin(upgradeName), executableData, force); err != nil {
+	if err := saveOrAbort(cfg.UpgradeBin(upgradeName), executableData, force, 0o755); err != nil {
 		return err
 	}
 
@@ -76,7 +73,7 @@ func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgrade
 			return fmt.Errorf("failed to marshal upgrade plan: %w", err)
 		}
 
-		if err := saveOrAbort(upgradeInfoPath, planData, force); err != nil {
+		if err := saveOrAbort(upgradeInfoPath, planData, force, 0o600); err != nil {
 			return err
 		}
 
@@ -123,7 +120,7 @@ func addUpgradeCmd(cmd *cobra.Command, args []string) error {
 }
 
 // saveOrAbort saves data to path or aborts if file exists and force is false
-func saveOrAbort(path string, data []byte, force bool) error {
+func saveOrAbort(path string, data []byte, force bool, perm os.FileMode) error {
 	if _, err := os.Stat(path); err == nil {
 		if !force {
 			return fmt.Errorf("file already exists at %s", path)
@@ -132,9 +129,8 @@ func saveOrAbort(path string, data []byte, force bool) error {
 		return fmt.Errorf("failed to check if file exists: %w", err)
 	}
 
-	//nolint:gosec // We need broader permissions to make it executable
-	if err := os.WriteFile(path, data, 0o755); err != nil {
-		return fmt.Errorf("failed to write binary to location: %w", err)
+	if err := cosmovisor.AtomicWriteFile(path, data, perm); err != nil {
+		return fmt.Errorf("failed to write file to location: %w", err)
 	}
 
 	return nil

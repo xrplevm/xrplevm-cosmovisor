@@ -12,7 +12,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/cosmos/cosmos-sdk/x/upgrade/plan"
+	"cosmossdk.io/log/v2"
+
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 
 	"github.com/xrplevm/xrplevm-cosmovisor"
@@ -46,10 +47,13 @@ func prepareUpgradeHandler(cmd *cobra.Command, _ []string) error {
 
 	logger := cfg.Logger(cmd.OutOrStdout())
 
+	ctx, stop := cosmovisor.NotifyStopSignal(context.Background())
+	defer stop()
+
 	grpcAddress := cfg.GRPCAddress
 	logger.Info("Using gRPC address", "address", grpcAddress)
 
-	upgradeInfo, err := queryUpgradeInfoFromChain(grpcAddress)
+	upgradeInfo, err := queryUpgradeInfoFromChain(ctx, grpcAddress)
 	if err != nil {
 		return fmt.Errorf("failed to query upgrade info: %w", err)
 	}
@@ -59,30 +63,23 @@ func prepareUpgradeHandler(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	logger.Info("Preparing for upgrade", "name", upgradeInfo.Name, "height", upgradeInfo.Height)
+	return prepareUpgrade(ctx, logger, cfg, *upgradeInfo)
+}
 
-	upgradeInfoParsed, err := plan.ParseInfo(upgradeInfo.Info, plan.ParseOptionEnforceChecksum(cfg.DownloadMustHaveChecksum))
-	if err != nil {
-		return fmt.Errorf("failed to parse upgrade info: %w", err)
+func prepareUpgrade(ctx context.Context, logger log.Logger, cfg *cosmovisor.Config, upgradePlan upgradetypes.Plan) error {
+	upgradePlan.Name = cosmovisor.UpgradeName(upgradePlan.Name, cfg.DisableRecase)
+	logger.Info("Preparing for upgrade", "name", upgradePlan.Name, "height", upgradePlan.Height)
+
+	if err := cosmovisor.InstallUpgradeBinary(ctx, logger, cfg, upgradePlan); err != nil {
+		return fmt.Errorf("failed to prepare upgrade: %w", err)
 	}
 
-	binaryURL, err := cosmovisor.GetBinaryURL(upgradeInfoParsed.Binaries)
-	if err != nil {
-		return fmt.Errorf("binary URL not found in upgrade plan. Cannot prepare for upgrade: %w", err)
-	}
-
-	logger.Info("Downloading upgrade binary", "url", binaryURL)
-
-	if err := plan.DownloadUpgrade(cfg.UpgradeDir(upgradeInfo.Name), binaryURL, cfg.Name); err != nil {
-		return fmt.Errorf("failed to download and verify binary: %w", err)
-	}
-
-	logger.Info("Upgrade preparation complete", "name", upgradeInfo.Name, "height", upgradeInfo.Height)
+	logger.Info("Upgrade preparation complete", "name", upgradePlan.Name, "height", upgradePlan.Height)
 
 	return nil
 }
 
-func queryUpgradeInfoFromChain(grpcAddress string) (*upgradetypes.Plan, error) {
+func queryUpgradeInfoFromChain(parent context.Context, grpcAddress string) (*upgradetypes.Plan, error) {
 	if grpcAddress == "" {
 		return nil, fmt.Errorf("gRPC address is empty")
 	}
@@ -95,7 +92,7 @@ func queryUpgradeInfoFromChain(grpcAddress string) (*upgradetypes.Plan, error) {
 
 	queryClient := upgradetypes.NewQueryClient(grpcConn)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 
 	res, err := queryClient.CurrentPlan(ctx, &upgradetypes.QueryCurrentPlanRequest{})
