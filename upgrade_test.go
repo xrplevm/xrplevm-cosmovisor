@@ -130,7 +130,7 @@ func (s *upgradeTestSuite) TestSetCurrentUpgradeLeavesLinkUnchangedOnInfoWriteEr
 	s.assertCurrentLink(cfg, "genesis")
 }
 
-func (s *upgradeTestSuite) TestCurrentLinkReplacesDanglingSymlink() {
+func (s *upgradeTestSuite) TestCurrentBinFailsOnBrokenOrNonSymlinkCurrent() {
 	cfg := prepareConfig(
 		s.T(),
 		fmt.Sprintf("%s/%s", workDir, "testdata/validate"),
@@ -140,17 +140,23 @@ func (s *upgradeTestSuite) TestCurrentLinkReplacesDanglingSymlink() {
 	curLink := filepath.Join(cfg.Root(), "current")
 	s.Require().NoError(os.Symlink("upgrades/does-not-exist", curLink))
 
-	bin, err := cfg.CurrentBin()
-	s.Require().NoError(err)
-	wantGenesis, err := filepath.EvalSymlinks(cfg.GenesisBin())
-	s.Require().NoError(err)
-	s.Require().Equal(wantGenesis, bin)
+	_, err := cfg.CurrentBin()
+	s.Require().Error(err)
+	s.assertCurrentLink(cfg, "upgrades/does-not-exist")
 
-	s.Require().NoError(os.Remove(curLink))
-	s.Require().NoError(os.Symlink("upgrades/does-not-exist", curLink))
+	// SetCurrentUpgrade still atomically replaces a dangling symlink with a validated upgrade.
 	s.Require().NoError(cfg.SetCurrentUpgrade(upgradetypes.Plan{Name: "chain2", Height: 49}))
 	requireCurrentBin(s.T(), cfg, cfg.UpgradeBin("chain2"))
 	s.assertCurrentLink(cfg, filepath.Join("upgrades", "chain2"))
+
+	// A non-symlink at current must also fail without being overwritten.
+	s.Require().NoError(os.Remove(curLink))
+	s.Require().NoError(os.WriteFile(curLink, []byte("not a link"), 0o600))
+	_, err = cfg.CurrentBin()
+	s.Require().Error(err)
+	info, statErr := os.Lstat(curLink)
+	s.Require().NoError(statErr)
+	s.Require().True(info.Mode().IsRegular())
 }
 
 func (s *upgradeTestSuite) assertCurrentLink(cfg *cosmovisor.Config, target string) {

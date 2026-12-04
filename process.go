@@ -326,7 +326,7 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 
 	bin, err := l.cfg.CurrentBin()
 	if err != nil {
-		return false, fmt.Errorf("error creating symlink to genesis: %w", err)
+		return false, fmt.Errorf("error resolving current binary: %w", err)
 	}
 
 	if err := plan.EnsureBinary(bin); err != nil {

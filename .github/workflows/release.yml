@@ -12,13 +12,8 @@ on:
         description: Release tag (e.g. v1.7.3-xrplevm.1)
         type: string
         required: true
-      is_latest_release:
-        description: Mark as the latest GitHub release
-        type: boolean
-        required: true
-        default: true
-      draft:
-        description: Publish as a draft release
+      prerelease:
+        description: Mark as a prerelease (does not update latest)
         type: boolean
         required: false
         default: false
@@ -64,27 +59,20 @@ jobs:
         id: tag
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_IS_LATEST: ${{ inputs.is_latest_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           TAG="$INPUT_TAG"
 
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "Invalid tag: $TAG (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z-]+(\.[0-9a-z-]+)*)?$ ]] || [ "${#TAG}" -gt 128 ]; then
+            echo "Invalid tag: $TAG (expected lowercase vX.Y.Z or vX.Y.Z-suffix, max 128 chars)" >&2
             exit 1
           fi
 
-          TAG_LOWER="$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$TAG_LOWER" == *-rc* ]]; then
+          if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$TAG" == *-rc* ]]; then
             IS_PRERELEASE="true"
+            IS_LATEST="false"
           else
             IS_PRERELEASE="false"
-          fi
-
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            IS_LATEST="false"
-          elif [ "$INPUT_IS_LATEST" != "true" ]; then
-            IS_LATEST="false"
-          else
             IS_LATEST="true"
           fi
 
@@ -114,27 +102,12 @@ jobs:
             echo "create=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Reject already-published release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.tag.outputs.value }}
-        run: |
-          if OUT="$(gh api -i "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1)"; then
-            echo "Published release $TAG already exists" >&2
-            exit 1
-          elif [[ ! "${OUT%%$'\n'*}" =~ ^HTTP/[0-9.]+[[:space:]]404([[:space:]]|$) ]]; then
-            echo "Failed to check existing release for $TAG:" >&2
-            printf '%s\n' "$OUT" >&2
-            exit 1
-          fi
-
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
 
-      - name: Verify GoReleaser build before tagging
-        if: ${{ !inputs.draft && steps.tag_state.outputs.create == 'true' }}
+      - name: Build release artifacts with GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
@@ -144,7 +117,7 @@ jobs:
           GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.value }}
 
       - name: Push release tag
-        if: ${{ !inputs.draft && steps.tag_state.outputs.create == 'true' }}
+        if: ${{ steps.tag_state.outputs.create == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.value }}
@@ -154,51 +127,53 @@ jobs:
             -f "ref=refs/tags/$TAG" \
             -f "sha=$SHA" >/dev/null
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: v2.20.3
-          # Always draft first so replace_existing_draft cleans prior drafts and -rc never publishes as stable
-          args: release --clean --skip=validate --draft
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.value }}
-
-      - name: Finalize GitHub release
-        if: ${{ !inputs.draft || steps.tag.outputs.is_prerelease == 'true' }}
+      - name: Publish or update GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.value }}
-          IS_DRAFT: ${{ inputs.draft }}
+          SHA: ${{ steps.tag.outputs.sha }}
           IS_PRERELEASE: ${{ steps.tag.outputs.is_prerelease }}
           IS_LATEST: ${{ steps.tag.outputs.is_latest }}
         run: |
-          ARGS=()
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            ARGS+=(--prerelease --latest=false)
-          else
-            ARGS+=(--latest="$IS_LATEST")
-          fi
-          if [ "$IS_DRAFT" != "true" ]; then
-            ARGS+=(--draft=false)
+          shopt -s nullglob
+          ASSETS=(dist/*.tar.gz dist/SHA256SUMS-*.txt)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release artifacts found in dist/" >&2
+            exit 1
           fi
 
-          for attempt in 1 2 3 4 5; do
-            if gh release edit "$TAG" -R "$GITHUB_REPOSITORY" "${ARGS[@]}"; then
-              exit 0
+          if OUT="$(gh api -i "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1)"; then
+            EXISTING="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            MISSING=()
+            for asset in "${ASSETS[@]}"; do
+              name="$(basename "$asset")"
+              if ! printf '%s\n' "$EXISTING" | grep -Fxq "$name"; then
+                MISSING+=("$asset")
+              fi
+            done
+            if [ "${#MISSING[@]}" -gt 0 ]; then
+              gh release upload "$TAG" "${MISSING[@]}" -R "$GITHUB_REPOSITORY"
             fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "Failed to finalize release $TAG after 5 attempts" >&2
-              exit 1
-            fi
-            sleep 3
-          done
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" \
+              --prerelease="$IS_PRERELEASE" \
+              --latest="$IS_LATEST"
+          elif [[ "${OUT%%$'\n'*}" =~ ^HTTP/[0-9.]+[[:space:]]404([[:space:]]|$) ]]; then
+            gh release create "$TAG" "${ASSETS[@]}" \
+              -R "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes "" \
+              --target "$SHA" \
+              --prerelease="$IS_PRERELEASE" \
+              --latest="$IS_LATEST"
+          else
+            echo "Failed to query existing release for $TAG:" >&2
+            printf '%s\n' "$OUT" >&2
+            exit 1
+          fi
 
   docker:
     name: Publish Docker Image
     needs: [release]
-    if: ${{ !inputs.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

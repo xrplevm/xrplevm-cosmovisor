@@ -64,7 +64,7 @@ func newUpgradeFileWatcher(cfg *Config) (*fileWatcher, error) {
 
 	bin, err := cfg.CurrentBin()
 	if err != nil {
-		return nil, fmt.Errorf("error creating symlink to genesis: %w", err)
+		return nil, fmt.Errorf("error resolving current binary: %w", err)
 	}
 
 	return &fileWatcher{

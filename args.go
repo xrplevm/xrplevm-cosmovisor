@@ -157,18 +157,22 @@ func (cfg *Config) WaitRestartDelay() {
 func (cfg *Config) CurrentBin() (string, error) {
 	cur := filepath.Join(cfg.Root(), currentLink)
 
-	// if nothing here, fallback to genesis
-	// if it is there, ensure it is a symlink
+	// Create the symlink to genesis only when current does not exist yet.
+	// Never silently downgrade an existing or broken current link back to genesis.
 	info, err := os.Lstat(cur)
-	if err != nil || (info.Mode()&os.ModeSymlink == 0) {
-		// Create symlink to the genesis
+	if os.IsNotExist(err) {
 		return cfg.SymLinkToGenesis()
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to stat current symlink: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return "", fmt.Errorf("%s already exists and is not a symlink: %w", cur, os.ErrExist)
 	}
 
 	res, err := filepath.EvalSymlinks(cur)
 	if err != nil {
-		// Create symlink to the genesis
-		return cfg.SymLinkToGenesis()
+		return "", fmt.Errorf("failed to resolve current symlink: %w", err)
 	}
 
 	// and return the binary
