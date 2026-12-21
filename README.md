@@ -85,7 +85,7 @@ services:
       DAEMON_NAME: exrpd
       DAEMON_HOME: /root/.exrpd
       DAEMON_ALLOW_DOWNLOAD_BINARIES: "true"
-      DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM: "true"
+      DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM: "false"
       DAEMON_RESTART_AFTER_UPGRADE: "true"
       DAEMON_UPGRADE_BINARY_RETRY_INTERVAL: "5s"
     volumes:
@@ -99,6 +99,8 @@ services:
 ```
 
 Because the image ships only `cosmovisor` (no application binary or validator keys), place the initial binary in `$DAEMON_HOME/cosmovisor/genesis/bin/$DAEMON_NAME` (or run `cosmovisor init <path>`) once before the first start.
+
+The example sets `DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM` to `"false"` because some XRPL EVM upgrade plans omit checksums. Cosmovisor still verifies any checksum in the download URL. Set it to `"true"` if every upgrade your node needs to download includes a checksum.
 
 ### Command Line Arguments And Environment Variables
 
@@ -174,9 +176,8 @@ The system administrator is responsible for:
 * configuring the host's init system (e.g. `systemd`, `launchd`, etc.)
 * appropriately setting the environmental variables
 * creating the `<DAEMON_HOME>/cosmovisor` directory
-* creating the `<DAEMON_HOME>/cosmovisor/genesis/bin` folder
-* creating the `<DAEMON_HOME>/cosmovisor/upgrades/<name>/bin` folders
-* placing the different versions of the `<DAEMON_NAME>` executable in the appropriate `bin` folders.
+* creating `<DAEMON_HOME>/cosmovisor/genesis/bin` and placing the genesis `<DAEMON_NAME>` executable there
+* for manual upgrades only, creating `<DAEMON_HOME>/cosmovisor/upgrades/<name>/bin` and placing the new `<DAEMON_NAME>` executable there.
 
 `cosmovisor` will set the `current` link to point to `genesis` at first start (i.e. when no `current` link exists) and then handle switching binaries at the correct points in time so that the system administrator can prepare days in advance and relax at upgrade time.
 
@@ -300,6 +301,27 @@ The result will look something like the following: `29139e1381b8177aec909fab9a75
 
 You can also use `sha512sum` if you would prefer to use longer hashes, or `md5sum` if you would prefer to use broken hashes. Whichever you choose, make sure to set the hash algorithm properly in the checksum argument to the URL.
 
+#### Empty upgrade directories
+
+For auto-download or `cosmovisor prepare-upgrade`, let `cosmovisor` create `upgrades/<name>`. Neither download method overwrites an existing directory, even if it is empty.
+
+If you already created `upgrades/v2/bin`, use `rmdir` to remove only empty directories:
+
+```shell
+UPGRADE_DIR="${DAEMON_HOME:?}/cosmovisor/upgrades/v2"
+rmdir "$UPGRADE_DIR/bin" && rmdir "$UPGRADE_DIR"
+```
+
+If `bin` does not exist, skip the first `rmdir`. Once `upgrades/v2` is gone, choose the recovery step for your download method:
+
+* Before the upgrade, rerun `cosmovisor prepare-upgrade` while the node's gRPC endpoint is available.
+* For auto-download at the upgrade height, restart `cosmovisor` if it exited. If it is still waiting, it retries automatically.
+
+If either directory contains files, leave the directories in place. To install a verified local executable, check `upgrades/v2/bin/$DAEMON_NAME`:
+
+* If the file is absent, run `cosmovisor add-upgrade v2 ./build/simd`.
+* If the file is empty or otherwise invalid, first confirm that `cosmovisor/current` does not point to `upgrades/v2`. Save a copy of the invalid file outside the upgrade directory. Then run `cosmovisor add-upgrade v2 ./build/simd --force`. Never use `--force` to replace the active executable before the upgrade height.
+
 ### Waiting for the Upgrade Binary
 
 By default, `cosmovisor` exits with an error if the upgrade binary is not available when the chain halts for an upgrade. When `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` is set to a nonzero duration (at least `1s`, e.g. `5s`), `cosmovisor` keeps running and retries at that interval until the binary is available, then runs backup, pre-upgrade hooks, and switches `current`.
@@ -323,9 +345,11 @@ mv "$UPGRADE_BIN_DIR/simd.tmp" "$UPGRADE_BIN_DIR/simd"
 Operational notes:
 
 * Manual binaries placed on disk are used as-is without checksum verification.
-* If `upgrades/<name>` already exists without a usable binary, remove it so auto-download can install into it.
+* If you created `upgrades/<name>` before auto-download, see [Empty upgrade directories](#empty-upgrade-directories).
 
 ### Preparing for an Upgrade
+
+Do not create `upgrades/<name>` before running `prepare-upgrade`. Even an [empty upgrade directory](#empty-upgrade-directories) blocks the download.
 
 To prepare for an upgrade, use the `prepare-upgrade` command:
 
