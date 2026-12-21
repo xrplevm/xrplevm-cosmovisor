@@ -330,7 +330,7 @@ Note that for this mechanism to provide strong security guarantees, all URLs sho
 Two limits to know about:
 
 * If the download URL points to a local directory (no scheme or `file://`), `cosmovisor` copies only the daemon binary (`bin/<daemon>` or `<daemon>`) into `upgrades/<name>`. Other files in that directory, such as shared libraries or hook scripts, are not copied. Use an archive URL, or install the upgrade by hand, if the upgrade needs them.
-* `SIGINT`, `SIGTERM`, and `SIGQUIT` cancel the download, but archive extraction is not interrupted: `cosmovisor` stops after the extraction ends. If the process is force-killed meanwhile, a `upgrades/%download-*` directory can remain. A later install attempt removes staging directories that are older than 11 minutes.
+* `SIGINT`, `SIGTERM`, and `SIGQUIT` cancel the download, but archive extraction is not interrupted: `cosmovisor` stops after the extraction ends. If the process is force-killed meanwhile, a `upgrades/%download-*` directory can remain. A later install attempt removes the staging directories that no other process uses.
 
 To properly create a sha256 checksum on linux, you can use the `sha256sum` utility. For example:
 
@@ -378,7 +378,7 @@ At each attempt, `cosmovisor`:
 1. Uses `upgrades/<name>/bin/$DAEMON_NAME` if it is a regular, non-empty file.
 2. Otherwise, if `DAEMON_ALLOW_DOWNLOAD_BINARIES=true` and `upgrades/<name>` does not exist, fetches the upgrade info and downloads the binary in a single pass into a unique `upgrades/%download-*` directory, moving it atomically to `upgrades/<name>` only after download, checksum verification, and non-empty checks succeed.
 
-While waiting, `cosmovisor` logs a warning on the first failure, whenever the failure reason changes, and at most once per minute while unchanged. Stalled HTTP headers or response bodies time out and retry cleanly, and `SIGINT`/`SIGTERM`/`SIGQUIT` cancels the wait and cleans staging. A download in progress stops at once. An archive extraction in progress finishes first (see [Auto-Download](#auto-download)).
+While waiting, `cosmovisor` logs a warning on the first failure, whenever the failure reason changes, and at most once per minute while unchanged. HTTP downloads have no total time limit. They time out and retry cleanly only if the server sends no data for 30 seconds, and `SIGINT`/`SIGTERM`/`SIGQUIT` cancels the wait and cleans staging. A download in progress stops at once. An archive extraction in progress finishes first (see [Auto-Download](#auto-download)).
 
 To place a binary manually during a wait, copy to a temporary file on the same filesystem and move it atomically into place (or use `cosmovisor add-upgrade`, which writes atomically):
 
@@ -392,6 +392,7 @@ mv "$UPGRADE_BIN_DIR/simd.tmp" "$UPGRADE_BIN_DIR/simd"
 Operational notes:
 
 * Manual binaries placed on disk are used as-is without checksum verification.
+* If a download is in progress when you place the binary, `cosmovisor` uses your binary only after the download ends. To use it at once, restart `cosmovisor`.
 * If you created `upgrades/<name>` before auto-download, see [Empty upgrade directories](#empty-upgrade-directories).
 
 ### Preparing for an Upgrade
@@ -409,7 +410,9 @@ This command performs the following actions:
 1. Retrieves upgrade information directly from the blockchain about the next scheduled upgrade.
 2. Downloads the new binary specified in the upgrade plan into a unique `upgrades/%download-*` directory.
 3. Verifies the binary's checksum (if required by configuration).
-4. Moves the staged download atomically to `upgrades/<name>` only if the download succeeded and the binary is non-empty. If a usable binary is already in `upgrades/<name>`, it is kept as-is without downloading.
+4. If `upgrades/<name>` does not exist, moves the verified download into place atomically. Otherwise, compares the downloaded executable with the installed one. This comparison does not cover other files in the archive.
+
+Each `prepare-upgrade` needs access to the download and enough space to stage it. If the executables differ, the command returns an error and leaves the installed file intact. `run` still uses the installed binary. Before the upgrade height, verify the correct release and replace the executable with `cosmovisor add-upgrade <name> <path> --force`.
 
 The `prepare-upgrade` command provides detailed logging throughout the process, including:
 

@@ -1,6 +1,7 @@
 package cosmovisor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -120,22 +121,40 @@ func ensureUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p 
 // An existing usable binary is kept without downloading. If the upgrade directory exists
 // without a usable binary, an error is returned and the directory is left untouched.
 // Downloads are staged in a unique upgrades/%download-* dir and atomically renamed into place only on success.
-func InstallUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan) (err error) {
+func InstallUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
+	return installUpgradeBinary(ctx, logger, cfg, p, false)
+}
+
+// PrepareUpgradeBinary downloads the plan's binary even if one is already installed.
+// It keeps the installed binary and reports a conflict if the executable bytes differ.
+func PrepareUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan) error {
+	return installUpgradeBinary(ctx, logger, cfg, p, true)
+}
+
+func installUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p upgradetypes.Plan, verifyExisting bool) (err error) {
 	bin := cfg.UpgradeBin(p.Name)
-	if err := ensureUsableBinary(bin); err == nil {
+	dir := cfg.UpgradeDir(p.Name)
+	useLocal := func() bool {
+		if verifyExisting || ensureUsableBinary(bin) != nil {
+			return false
+		}
 		logger.Info("upgrade binary already in place, kept as it is", "name", p.Name, "path", bin)
+		return true
+	}
+	if useLocal() {
 		return nil
 	}
 
-	switch fi, err := os.Lstat(cfg.UpgradeDir(p.Name)); {
-	case fi != nil:
-		if ensureUsableBinary(bin) == nil {
-			logger.Info("upgrade binary already in place, kept as it is", "name", p.Name, "path", bin)
+	existing, err := os.Lstat(dir)
+	switch {
+	case existing != nil:
+		if useLocal() {
 			return nil
 		}
-		return errors.New("upgrade dir already exists, won't overwrite")
-	case os.IsNotExist(err):
-	default:
+		if !verifyExisting || !isNonSymlinkRegularFile(bin) {
+			return errors.New("upgrade dir already exists, won't overwrite")
+		}
+	case !os.IsNotExist(err):
 		return fmt.Errorf("unhandled error: %w", err)
 	}
 
@@ -147,13 +166,14 @@ func InstallUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p
 	if err := os.MkdirAll(cfg.BaseUpgradeDir(), 0o755); err != nil {
 		return fmt.Errorf("cannot create upgrades dir: %w", err)
 	}
-	if err := removeStaleDownloadStaging(cfg); err != nil {
+	if err := removeStaleTempDirs(cfg.BaseUpgradeDir(), downloadStagingDirPrefix); err != nil {
 		return fmt.Errorf("cannot clear download staging dir: %w", err)
 	}
-	staging, err := os.MkdirTemp(cfg.BaseUpgradeDir(), downloadStagingDirPrefix)
+	staging, lock, err := createLockedTempDir(logger, cfg.BaseUpgradeDir(), downloadStagingDirPrefix)
 	if err != nil {
 		return fmt.Errorf("cannot create download staging dir: %w", err)
 	}
+	defer lock.Close()
 	stagingName := filepath.Base(staging)
 	defer func() {
 		if cleanupErr := removePathInRoot(cfg.BaseUpgradeDir(), stagingName); cleanupErr != nil {
@@ -162,21 +182,85 @@ func InstallUpgradeBinary(ctx context.Context, logger log.Logger, cfg *Config, p
 	}()
 
 	stagedDir := filepath.Join(staging, "upgrade")
-	logger.Info("no upgrade binary found, beginning to download it", "url", binaryURL)
+	if existing != nil {
+		logger.Info("downloading upgrade binary to verify existing file", "path", bin, "url", binaryURL)
+	} else {
+		logger.Info("no upgrade binary found, beginning to download it", "url", binaryURL)
+	}
 	if err := downloadUpgrade(ctx, stagedDir, binaryURL, cfg.Name); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(stagedDir, cfg.UpgradeDir(p.Name)); err != nil {
-		if ensureUsableBinary(bin) == nil {
-			logger.Info("upgrade binary already in place, kept as it is", "name", p.Name, "path", bin)
+	if existing == nil {
+		renameErr := os.Rename(stagedDir, dir)
+		switch {
+		case renameErr == nil:
+			logger.Info("downloading binary complete")
 			return nil
+		case useLocal():
+			return nil
+		case !verifyExisting || !isNonSymlinkRegularFile(bin):
+			return fmt.Errorf("cannot install downloaded upgrade: %w", renameErr)
 		}
-		return fmt.Errorf("cannot install downloaded upgrade: %w", err)
 	}
-	logger.Info("downloading binary complete")
+
+	// A manual install can also arrive while the download is in progress.
+	return verifyExistingBinary(ctx, bin, filepath.Join(stagedDir, "bin", cfg.Name))
+}
+
+func verifyExistingBinary(ctx context.Context, bin, staged string) error {
+	installed, err := os.Open(bin)
+	if err != nil {
+		return err
+	}
+	defer installed.Close()
+	download, err := os.Open(staged)
+	if err != nil {
+		return err
+	}
+	defer download.Close()
+
+	local, err := installed.Stat()
+	if err != nil {
+		return err
+	}
+	requested, err := download.Stat()
+	if err != nil {
+		return err
+	}
+	match := local.Size() == requested.Size()
+	var a, b [32 * 1024]byte
+	for remaining := requested.Size(); match && remaining > 0; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(remaining, int64(len(a)))
+		if _, err := io.ReadFull(installed, a[:n]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(download, b[:n]); err != nil {
+			return err
+		}
+		match = bytes.Equal(a[:n], b[:n])
+		remaining -= n
+	}
+	if !match {
+		return fmt.Errorf("existing upgrade binary %q differs from the plan: verify the requested binary and use add-upgrade --force before activation", bin)
+	}
+
+	current, err := os.Stat(bin)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(local, current) || local.Size() != current.Size() || !local.ModTime().Equal(current.ModTime()) {
+		return fmt.Errorf("upgrade binary %q changed during verification, retry prepare-upgrade", bin)
+	}
+	// Apply the executable bits only to the file we compared, never to a replacement.
+	if mode := current.Mode().Perm(); mode&0o111 != 0o111 {
+		return installed.Chmod(mode | 0o111)
+	}
 	return nil
 }
 
@@ -256,8 +340,17 @@ func downloadUpgrade(ctx context.Context, staging, binaryURL, daemonName string)
 				return moveStagedBinary(rootBin, target, daemonName)
 			}
 		}
-		if entries, err := os.ReadDir(staging); err == nil && len(entries) == 1 && entries[0].Type().IsRegular() {
-			singleBin := filepath.Join(staging, entries[0].Name())
+		// An archive with a single file can use any name and folder for the binary.
+		var files int
+		var singleBin string
+		err = filepath.WalkDir(staging, func(path string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				files++
+				singleBin = path
+			}
+			return err
+		})
+		if err == nil && files == 1 && isNonSymlinkRegularFile(singleBin) {
 			if err := ensureUsableBinary(singleBin); err == nil {
 				return moveStagedBinary(singleBin, target, daemonName)
 			}
@@ -432,7 +525,6 @@ func newGetterClient(ctx context.Context, mode getter.ClientMode, src, dst strin
 		DoNotCheckHeadFirst:   true,
 		XTerraformGetDisabled: true,
 		HeadFirstTimeout:      downloadHeaderTimeout,
-		ReadTimeout:           downloadMaxDuration,
 	}
 
 	getters := map[string]getter.Getter{
@@ -496,43 +588,6 @@ func (b *idleTimeoutBody) Read(p []byte) (int, error) {
 
 func (b *idleTimeoutBody) Close() error {
 	return b.rc.Close()
-}
-
-func removeStaleDownloadStaging(cfg *Config) error {
-	root, err := os.OpenRoot(cfg.BaseUpgradeDir())
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-
-	entries, err := fs.ReadDir(root.FS(), ".")
-	if err != nil {
-		return err
-	}
-	cutoff := time.Now().Add(-downloadMaxDuration - time.Minute)
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, downloadStagingDirPrefix) {
-			continue
-		}
-		info, err := root.Lstat(name)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if info.ModTime().After(cutoff) {
-			continue
-		}
-		if err := removeTreeInRoot(root, name, info); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func isNonSymlinkDir(path string) bool {

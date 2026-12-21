@@ -70,7 +70,7 @@ func prepareUpgrade(ctx context.Context, logger log.Logger, cfg *cosmovisor.Conf
 	upgradePlan.Name = cosmovisor.UpgradeName(upgradePlan.Name, cfg.DisableRecase)
 	logger.Info("Preparing for upgrade", "name", upgradePlan.Name, "height", upgradePlan.Height)
 
-	if err := cosmovisor.InstallUpgradeBinary(ctx, logger, cfg, upgradePlan); err != nil {
+	if err := cosmovisor.PrepareUpgradeBinary(ctx, logger, cfg, upgradePlan); err != nil {
 		return fmt.Errorf("failed to prepare upgrade: %w", err)
 	}
 

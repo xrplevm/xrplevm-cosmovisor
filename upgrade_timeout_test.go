@@ -99,6 +99,29 @@ func TestDownloadTimeoutsAndCancel(t *testing.T) {
 		require.Empty(t, entries)
 	})
 
+	t.Run("slow response body that makes progress completes", func(t *testing.T) {
+		origMax := downloadMaxDuration
+		downloadMaxDuration = 200 * time.Millisecond
+		downloadIdleTimeout = 5 * time.Second
+		t.Cleanup(func() { downloadMaxDuration = origMax })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for range 10 {
+				_, _ = w.Write([]byte("data"))
+				w.(http.Flusher).Flush()
+				time.Sleep(50 * time.Millisecond)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := &Config{Home: t.TempDir(), Name: "autod", AllowDownloadBinaries: true}
+		p := upgradetypes.Plan{
+			Name: "v1",
+			Info: fmt.Sprintf(`{"binaries":{"%s":"%s/autod"}}`, OSArch(), srv.URL),
+		}
+		require.NoError(t, InstallUpgradeBinary(context.Background(), log.NewTestLogger(t), cfg, p))
+	})
+
 	t.Run("context cancel aborts in-flight download and cleans staging", func(t *testing.T) {
 		downloadHeaderTimeout = 5 * time.Second
 		downloadIdleTimeout = 5 * time.Second
@@ -384,7 +407,7 @@ func TestInstallUpgradeBinaryLocalDir(t *testing.T) {
 	})
 }
 
-func TestDownloadStagingKeepsFreshModTimeOnOldTar(t *testing.T) {
+func TestDownloadStagingKeepsLockedDir(t *testing.T) {
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
 	tw := tar.NewWriter(gz)
@@ -403,12 +426,14 @@ func TestDownloadStagingKeepsFreshModTimeOnOldTar(t *testing.T) {
 
 	cfg := &Config{Home: t.TempDir(), Name: "autod", AllowDownloadBinaries: true}
 	require.NoError(t, os.MkdirAll(cfg.BaseUpgradeDir(), 0o755))
-	staging, err := os.MkdirTemp(cfg.BaseUpgradeDir(), downloadStagingDirPrefix)
+	staging, lock, err := createLockedTempDir(log.NewTestLogger(t), cfg.BaseUpgradeDir(), downloadStagingDirPrefix)
 	require.NoError(t, err)
+	defer lock.Close()
 	stagedDir := filepath.Join(staging, "upgrade")
 
 	require.NoError(t, downloadUpgrade(context.Background(), stagedDir, archivePath, cfg.Name))
-	require.NoError(t, removeStaleDownloadStaging(cfg))
+	require.NoError(t, os.Chtimes(staging, oldTime, oldTime))
+	require.NoError(t, removeStaleTempDirs(cfg.BaseUpgradeDir(), downloadStagingDirPrefix))
 	require.FileExists(t, filepath.Join(stagedDir, "bin", "autod"))
 }
 
@@ -454,27 +479,29 @@ func TestInstallUpgradeBinaryConcurrentStaleStagingSweep(t *testing.T) {
 func TestInstallUpgradeBinarySingleFileArchiveRenamed(t *testing.T) {
 	binData := []byte("#!/bin/sh\necho renamed\n")
 
-	t.Run("tar.gz single renamed binary", func(t *testing.T) {
-		var archive bytes.Buffer
-		gz := gzip.NewWriter(&archive)
-		tw := tar.NewWriter(gz)
-		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "autod-v2-linux-amd64", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(binData))}))
-		_, err := tw.Write(binData)
-		require.NoError(t, err)
-		require.NoError(t, tw.Close())
-		require.NoError(t, gz.Close())
+	for _, name := range []string{"autod-v2-linux-amd64", "build/autod"} {
+		t.Run("tar.gz single binary "+name, func(t *testing.T) {
+			var archive bytes.Buffer
+			gz := gzip.NewWriter(&archive)
+			tw := tar.NewWriter(gz)
+			require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(binData))}))
+			_, err := tw.Write(binData)
+			require.NoError(t, err)
+			require.NoError(t, tw.Close())
+			require.NoError(t, gz.Close())
 
-		archivePath := filepath.Join(t.TempDir(), "release.tar.gz")
-		require.NoError(t, os.WriteFile(archivePath, archive.Bytes(), 0o600))
+			archivePath := filepath.Join(t.TempDir(), "release.tar.gz")
+			require.NoError(t, os.WriteFile(archivePath, archive.Bytes(), 0o600))
 
-		cfg := &Config{Home: t.TempDir(), Name: "autod", AllowDownloadBinaries: true}
-		p := upgradetypes.Plan{Name: "v2", Info: fmt.Sprintf(`{"binaries":{"%s":%q}}`, OSArch(), archivePath)}
-		require.NoError(t, InstallUpgradeBinary(context.Background(), log.NewNopLogger(), cfg, p))
+			cfg := &Config{Home: t.TempDir(), Name: "autod", AllowDownloadBinaries: true}
+			p := upgradetypes.Plan{Name: "v2", Info: fmt.Sprintf(`{"binaries":{"%s":%q}}`, OSArch(), archivePath)}
+			require.NoError(t, InstallUpgradeBinary(context.Background(), log.NewNopLogger(), cfg, p))
 
-		installed, err := os.ReadFile(cfg.UpgradeBin("v2"))
-		require.NoError(t, err)
-		require.Equal(t, binData, installed)
-	})
+			installed, err := os.ReadFile(cfg.UpgradeBin("v2"))
+			require.NoError(t, err)
+			require.Equal(t, binData, installed)
+		})
+	}
 
 	t.Run("zip single renamed binary", func(t *testing.T) {
 		var archive bytes.Buffer
