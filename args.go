@@ -1,6 +1,7 @@
 package cosmovisor
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -469,7 +471,7 @@ func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) error {
 	upgrade := filepath.Join(upgradesDir, safeName)
 
 	infoPath := filepath.Join(cfg.Root(), upgrade, upgradetypes.UpgradeInfoFilename)
-	if err := AtomicWriteFile(infoPath, bz, 0o600); err != nil {
+	if err := AtomicWriteFile(infoPath, bz, 0o644); err != nil {
 		return err
 	}
 
@@ -481,9 +483,54 @@ func (cfg *Config) SetCurrentUpgrade(u upgradetypes.Plan) error {
 	return nil
 }
 
+// WriteManualUpgradeInfo publishes a manual plan or a batch of plans that the node
+// can read and overwrite, for example if governance schedules an upgrade.
+func WriteManualUpgradeInfo(path string, data []byte) error {
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	regular := err == nil && info.Mode().IsRegular()
+	uid := os.Geteuid()
+	if uid == 0 {
+		owner := info
+		if !regular || info.Sys().(*syscall.Stat_t).Uid == 0 {
+			owner, err = os.Stat(filepath.Dir(path))
+			if err != nil {
+				return err
+			}
+		}
+		uid = int(owner.Sys().(*syscall.Stat_t).Uid)
+	}
+
+	// A pending backup compares permissions as well as bytes. Repairing
+	// ownership must not change the mode of an identical plan.
+	perm := os.FileMode(0o644)
+	if regular && info.Size() == int64(len(data)) && info.Mode().Perm()&0o600 == 0o600 {
+		current, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrPermission) {
+			return err
+		}
+		if err == nil && bytes.Equal(current, data) {
+			if int(info.Sys().(*syscall.Stat_t).Uid) == uid {
+				return nil
+			}
+			perm = info.Mode().Perm()
+		}
+	}
+	if os.Geteuid() != 0 {
+		uid = -1
+	}
+	return atomicWriteFile(path, data, perm, uid)
+}
+
 // AtomicWriteFile writes data to a temporary file in the same directory, syncs it,
 // and renames it atomically into place.
-func AtomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
+func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFile(path, data, perm, -1)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode, uid int) (err error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
@@ -499,6 +546,19 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
 	if _, err = tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
+	}
+	if uid >= 0 {
+		info, statErr := tmp.Stat()
+		if statErr != nil {
+			_ = tmp.Close()
+			return statErr
+		}
+		if int(info.Sys().(*syscall.Stat_t).Uid) != uid {
+			if err = tmp.Chown(uid, -1); err != nil {
+				_ = tmp.Close()
+				return fmt.Errorf("cannot set upgrade plan owner to uid %d: %w", uid, err)
+			}
+		}
 	}
 	if err = tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()

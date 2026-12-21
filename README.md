@@ -218,12 +218,53 @@ When the upgrade mechanism is triggered, `cosmovisor` will:
 3. run `COSMOVISOR_CUSTOM_PREUPGRADE` (if set) and the staged binary's `pre-upgrade` command;
 4. atomically save `data/upgrade-info.json` to `cosmovisor/upgrades/<name>/upgrade-info.json` and swap the `current` symbolic link to `upgrades/<name>`.
 
+### Retrying an Upgrade After a Backup
+
+On Linux, `DAEMON_HOME/data` and the backup can share unchanged blocks if both are on the same filesystem and it supports cloning (for example, Btrfs). Otherwise, allow space for a full copy. `cosmovisor` does not verify the backup on the first attempt.
+
+Network filesystems such as NFS are not tested as a backup location. On NFS, `cosmovisor` may be unable to lock its temporary copy. It then keeps the `.data-backup-tmp-*` directories of interrupted backups. Check how your setup behaves, and remove those directories by hand when no backup is running.
+
+If the upgrade fails after a backup but before `current` changes, fix the error and restart `cosmovisor` with the same command and settings. For the same plan, `cosmovisor` resumes without starting the old daemon. It compares the backup with `DAEMON_HOME/data`, including file contents, permissions, and symbolic links. It rejects hard-linked backup files. A match proves that the trees agree now, not that neither has changed since the backup. It then runs the pre-upgrade steps again. Hooks must be safe to repeat.
+
+Use the exact `start` arguments from the failed run, in the same order. Even adding `--home` with the same path changes the command. If the arguments differ, `cosmovisor` stops before it starts the old daemon. You can still run `version` and `status`. If you cannot use the original arguments, follow the recovery steps below. `start` also stops if a pending backup record exists and `data/upgrade-info.json` is unreadable or invalid. Correct the file and retry.
+
+If `data` or a database is a symbolic link, see [Backups with symbolic links](#backups-with-symbolic-links) before retrying.
+
+If verification fails, stop automatic restarts. Keep the original backup and check the node's data and backup location. Restore the expected backup or settings if possible. Do not roll back validator signing state.
+
+> [!WARNING]
+> Without the pending backup record, `cosmovisor` starts the old daemon before it takes a new backup. For a manual upgrade scheduled with `--upgrade-height`, the old daemon can process more blocks. If the node must stay at the upgrade height, keep it stopped and leave the record in place.
+
+Only if it is safe to run the old daemon and back up the current data, move the `cosmovisor/.pending-backup-*` file named in the error aside. Restart `cosmovisor` to make a new backup.
+
+### Backups with symbolic links
+
+`cosmovisor` copies links, not their targets. If `data` itself is a link, the backup is just a link. The first upgrade attempt still runs. Unlike a fresh start on earlier versions, a retry after a failed or interrupted pre-upgrade step stops if the backup is not a real directory or a link cannot resolve within each tree. Relative links that resolve inside both trees work.
+
+With backups enabled, `start` warns about the first such link at `data` or directly below it. The backup also checks nested links. Take a separate snapshot of external data at the upgrade height before any hook can change it. For example, make this the first step of `COSMOVISOR_CUSTOM_PREUPGRADE`. Stop the hook if the snapshot fails. On retry, keep the original snapshot instead of overwriting it.
+
+Prefer a real directory or a persistent bind mount of a readable subdirectory, not the volume root (the service may not be able to read `lost+found`). Allow space for a full copy across filesystems. With systemd, configure the mount and add `RequiresMountsFor=` with its absolute path to the service. Check that the expected volume is mounted before starting the node.
+
+To resume a manual upgrade **without starting the old daemon**:
+
+1. Stop the service and automatic restarts. Confirm that `current` still points to the old binary. Keep the pending record named in the error, `data/upgrade-info.json` and the validator's latest signing state.
+2. Verify that the failed step did not change the data. Otherwise, restore the database from an independent snapshot at that height. Never roll back signing state. If you cannot verify or restore the data, keep the node stopped.
+3. Replace external links with real directories containing the verified data or bind mount those directories in place. Check that the service user can read them.
+4. Move the link-only or incomplete backup aside, not the pending record. As the service user, make an independent copy at the exact `directory` path in that record. For example, on Linux, set `backup` to that now absent path outside `data` and run `cp -a --no-preserve=links -- "$DAEMON_HOME/data" "$backup"`. Do not use hard links. If the copy fails, move the partial copy aside before trying again.
+5. Fix the failed step. Restart with the same command and settings. Check for `reusing verified backup`, the new `current` target and advancing blocks before enabling automatic restarts.
+
 ### Adding Upgrade Binary
 
 `cosmovisor` has an `add-upgrade` command that allows to easily link a binary to an upgrade. It creates a new folder in `cosmovisor/upgrades/<name>` and copies the provided executable file to `cosmovisor/upgrades/<name>/bin/<DAEMON_NAME>`.
 
 Using the `--upgrade-height` flag allows to specify at which height the binary should be switched, without going via a governance proposal.
 This enables support for an emergency coordinated upgrades where the binary must be switched at a specific height, but there is no time to go through a governance proposal.
+
+Run `add-upgrade` as the service user so the node can write to the upgrade directory. `--upgrade-height` and `add-batch-upgrade` write new or changed manual plans with mode `0644`. If you run it as root, `cosmovisor` keeps the existing non-root owner of the plan or batch file, or uses the owner of `DAEMON_HOME/data`. It does not change the owner of the upgrade directory.
+
+If you reinstall the binary with `--force` and repeat `--upgrade-height`, `cosmovisor` preserves the permissions of a byte-for-byte identical, usable plan. For example, when root transfers an existing `0755` plan to the service user, the mode stays `0755` so that it still matches the pending backup.
+
+If the service cannot read the plan, `cosmovisor` logs a warning and keeps polling. Correct the permissions before the scheduled height. If scheduling fails after the binary was installed, check the existing plan and binary before retrying. To replace only the binary, omit `--upgrade-height` so the plan and its permissions stay unchanged.
 
 > [!WARNING]
 > `--upgrade-height` creates an `upgrade-info.json` file. This means if a chain upgrade via governance proposal is executed before the specified height with `--upgrade-height`, the governance proposal will overwrite the `upgrade-info.json` plan created by `add-upgrade --upgrade-height <height>`.

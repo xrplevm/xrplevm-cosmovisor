@@ -54,12 +54,16 @@ func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgrade
 		return fmt.Errorf("failed to read binary: %w", err)
 	}
 
-	if err := saveOrAbort(cfg.UpgradeBin(upgradeName), executableData, force, 0o755); err != nil {
+	bin := cfg.UpgradeBin(upgradeName)
+	if err := checkOverwrite(bin, force); err != nil {
 		return err
+	}
+	if err := cosmovisor.AtomicWriteFile(bin, executableData, 0o755); err != nil {
+		return fmt.Errorf("failed to write file to location: %w", err)
 	}
 
 	logger.Info(fmt.Sprintf("Using %s for %s upgrade", executablePath, upgradeName))
-	logger.Info(fmt.Sprintf("Upgrade binary located at %s", cfg.UpgradeBin(upgradeName)))
+	logger.Info(fmt.Sprintf("Upgrade binary located at %s", bin))
 
 	if upgradeHeight > 0 {
 		plan := upgradetypes.Plan{Name: upgradeName, Height: upgradeHeight}
@@ -73,8 +77,11 @@ func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgrade
 			return fmt.Errorf("failed to marshal upgrade plan: %w", err)
 		}
 
-		if err := saveOrAbort(upgradeInfoPath, planData, force, 0o600); err != nil {
-			return err
+		if err = checkOverwrite(upgradeInfoPath, force); err == nil {
+			err = cosmovisor.WriteManualUpgradeInfo(upgradeInfoPath, planData)
+		}
+		if err != nil {
+			return fmt.Errorf("binary installed at %s but upgrade not scheduled: %w", bin, err)
 		}
 
 		logger.Info(fmt.Sprintf("%s created, %s upgrade binary will switch at height %d", upgradeInfoPath, upgradeName, upgradeHeight))
@@ -119,18 +126,13 @@ func addUpgradeCmd(cmd *cobra.Command, args []string) error {
 	return addUpgrade(cfg, force, upgradeHeight, upgradeName, executablePath, cfg.UpgradeInfoFilePath())
 }
 
-// saveOrAbort saves data to path or aborts if file exists and force is false
-func saveOrAbort(path string, data []byte, force bool, perm os.FileMode) error {
+func checkOverwrite(path string, force bool) error {
 	if _, err := os.Stat(path); err == nil {
 		if !force {
 			return fmt.Errorf("file already exists at %s", path)
 		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("failed to check if file exists: %w", err)
-	}
-
-	if err := cosmovisor.AtomicWriteFile(path, data, perm); err != nil {
-		return fmt.Errorf("failed to write file to location: %w", err)
 	}
 
 	return nil

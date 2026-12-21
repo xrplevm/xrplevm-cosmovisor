@@ -37,7 +37,7 @@ type Launcher struct {
 }
 
 func NewLauncher(logger log.Logger, cfg *Config) (Launcher, error) {
-	fw, err := newUpgradeFileWatcher(cfg)
+	fw, err := newUpgradeFileWatcher(cfg, logger)
 	if err != nil {
 		return Launcher{}, err
 	}
@@ -333,7 +333,28 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 		return false, fmt.Errorf("current binary is invalid: %w", err)
 	}
 
+	// Without the applied upgrade, its plan looks new and the upgrade runs again.
+	if isStartCommand(args) {
+		if _, err := l.cfg.UpgradeInfo(); errors.Is(err, fs.ErrPermission) {
+			return false, fmt.Errorf("cannot check the applied upgrade, give the service user access to the cosmovisor directory: %w", err)
+		}
+	}
+
 	l.fw.currentBin = bin
+	l.fw.appArgs = args
+	resume, err := l.resumePendingUpgrade()
+	if err != nil {
+		return false, err
+	}
+	if resume {
+		return l.upgrade(ctx)
+	}
+
+	if !l.cfg.UnsafeSkipBackup && isStartCommand(args) {
+		if link := firstUnverifiedBackupLink(filepath.Join(l.cfg.Home, "data")); link != "" {
+			l.logger.Warn("backup will copy the symlink, not its target. Back up linked data separately before the upgrade. Automatic retries require a self-contained backup", "path", link)
+		}
+	}
 	l.logger.Info("running app", "path", bin, "args", args)
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = stdin
@@ -362,7 +383,6 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 		}
 	})
 
-	l.fw.appArgs = args
 	needsUpdate, err := l.waitForUpgradeOrExit(ctx, cmd)
 	clearForward()
 	cancelWatcher()
@@ -377,7 +397,10 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 	if err != nil || !needsUpdate {
 		return false, err
 	}
+	return l.upgrade(ctx)
+}
 
+func (l Launcher) upgrade(ctx context.Context) (bool, error) {
 	if l.cfg.RestartDelay > 0 {
 		l.logger.Info("waiting before upgrade", "delay", l.cfg.RestartDelay)
 		sleepOrDone(ctx, l.cfg.RestartDelay)
@@ -394,7 +417,7 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 		return false, err
 	}
 
-	if err := l.doBackup(ctx); err != nil {
+	if err := l.backupForUpgrade(ctx); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
 		}
@@ -420,6 +443,11 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 	}
 	if err := l.cfg.SetCurrentUpgrade(l.fw.currentInfo); err != nil {
 		return false, err
+	}
+	if !l.cfg.UnsafeSkipBackup {
+		if err := os.Remove(l.backupRecord(l.fw.currentInfo)); err != nil {
+			l.logger.Warn("failed to remove pending backup record", "error", err)
+		}
 	}
 
 	return true, nil
@@ -578,7 +606,42 @@ func removePathInRoot(baseDir, name string) error {
 	return removeTreeInRoot(root, name, info)
 }
 
-func removeStaleBackupTempDirs(base string) error {
+func lockTempDir(dir *os.File) error {
+	return syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+// createLockedTempDir returns a new directory and the open file that locks it.
+// The lock ends when the file is closed or the process dies.
+func createLockedTempDir(logger log.Logger, base, prefix string) (string, *os.File, error) {
+	for {
+		path, err := os.MkdirTemp(base, prefix)
+		if err != nil {
+			return "", nil, err
+		}
+		dir, err := os.Open(path)
+		if err == nil {
+			err = lockTempDir(dir)
+			if err != nil && !errors.Is(err, syscall.EWOULDBLOCK) {
+				logger.Warn("cannot lock the temporary directory, remove it by hand if cosmovisor is killed", "path", path, "error", err)
+				return path, dir, nil
+			}
+			if err == nil {
+				if _, err = os.Lstat(path); err == nil {
+					return path, dir, nil
+				}
+			}
+			_ = dir.Close()
+		}
+		// The cleanup of another process can remove the directory before we lock it.
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.EWOULDBLOCK) {
+			return "", nil, err
+		}
+	}
+}
+
+// Another process can share the base directory. Remove only the directories that
+// we can lock, because a failed lock can mean that a copy or download is in progress.
+func removeStaleTempDirs(base, prefix string) error {
 	root, err := os.OpenRoot(base)
 	if err != nil {
 		return err
@@ -590,7 +653,7 @@ func removeStaleBackupTempDirs(base string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), backupTempDirPrefix) {
+		if !strings.HasPrefix(entry.Name(), prefix) {
 			continue
 		}
 		info, err := root.Lstat(entry.Name())
@@ -600,7 +663,17 @@ func removeStaleBackupTempDirs(base string) error {
 		if err != nil {
 			return err
 		}
-		if err := removeTreeInRoot(root, entry.Name(), info); err != nil {
+		dir, err := root.Open(entry.Name())
+		if err != nil {
+			continue
+		}
+		if err := lockTempDir(dir); err != nil {
+			_ = dir.Close()
+			continue
+		}
+		err = removeTreeInRoot(root, entry.Name(), info)
+		_ = dir.Close()
+		if err != nil {
 			return err
 		}
 	}
@@ -619,38 +692,46 @@ func (r ctxReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
+type backupReader struct {
+	io.Reader
+	ctx context.Context
+}
+
+// Keep both files visible to io.CopyN so Linux can clone extents. Bound each
+// request so a shutdown can interrupt the copy of a large database file.
+func (r backupReader) WriteTo(dst io.Writer) (int64, error) {
+	var written int64
+	for {
+		if err := r.ctx.Err(); err != nil {
+			return written, err
+		}
+		n, err := io.CopyN(dst, r.Reader, 8<<20)
+		written += n
+		// A failed copy_file_range can make the count too small, so only an empty
+		// copy proves the end of the file.
+		if errors.Is(err, io.EOF) {
+			if n == 0 {
+				return written, nil
+			}
+			continue
+		}
+		if err != nil {
+			return written, err
+		}
+	}
+}
+
 func (l Launcher) doBackup(ctx context.Context) error {
-	if l.cfg.UnsafeSkipBackup {
-		return nil
-	}
-
-	var uInfo upgradetypes.Plan
-	upgradeInfoFile, err := os.ReadFile(l.cfg.UpgradeInfoFilePath())
-	if err != nil {
-		return fmt.Errorf("error while reading upgrade-info.json: %w", err)
-	}
-
-	if err = json.Unmarshal(upgradeInfoFile, &uInfo); err != nil {
-		return err
-	}
-
-	if uInfo.Name == "" {
-		return errors.New("upgrade-info.json is empty")
-	}
-
-	if err := removeStaleBackupTempDirs(l.cfg.DataBackupPath); err != nil {
+	if err := removeStaleTempDirs(l.cfg.DataBackupPath, backupTempDirPrefix); err != nil {
 		return fmt.Errorf("error while cleaning stale data backup dirs: %w", err)
 	}
 
 	st := time.Now()
-	dst, err := uniqueBackupDir(l.cfg.DataBackupPath, st)
-	if err != nil {
-		return fmt.Errorf("error while resolving data backup dir: %w", err)
-	}
-	tmpDir, err := os.MkdirTemp(l.cfg.DataBackupPath, backupTempDirPrefix+"*")
+	tmpDir, lock, err := createLockedTempDir(l.logger, l.cfg.DataBackupPath, backupTempDirPrefix)
 	if err != nil {
 		return fmt.Errorf("error while creating temp data backup dir: %w", err)
 	}
+	defer lock.Close()
 	committed := false
 	defer func() {
 		if !committed {
@@ -660,13 +741,21 @@ func (l Launcher) doBackup(ctx context.Context) error {
 
 	l.logger.Info("starting to take backup of data directory", "backup start time", st)
 
-	err = copy.Copy(filepath.Join(l.cfg.Home, "data"), tmpDir, copy.Options{
-		CopyBufferSize: 1024 * 1024,
-		WrapReader: func(r io.Reader) io.Reader {
-			return ctxReader{ctx: ctx, r: r}
+	src := filepath.Join(l.cfg.Home, "data")
+	var unverifiedLink string
+	// Setting CopyBufferSize hides the destination file from WriteTo.
+	err = copy.Copy(src, tmpDir, copy.Options{
+		OnSymlink: func(path string) copy.SymlinkAction {
+			if unverifiedLink == "" && unverifiedBackupLink(src, path) {
+				unverifiedLink = path
+			}
+			return copy.Shallow
 		},
 		Skip: func(os.FileInfo, string, string) (bool, error) {
 			return false, ctx.Err()
+		},
+		WrapReader: func(r io.Reader) io.Reader {
+			return backupReader{Reader: r, ctx: ctx}
 		},
 	})
 	if err != nil {
@@ -678,11 +767,37 @@ func (l Launcher) doBackup(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpDir, dst); err != nil {
-		return fmt.Errorf("error while finalizing data backup: %w", err)
+	record := l.backupRecord(l.fw.currentInfo)
+	var dst string
+	for !committed {
+		dst, err = uniqueBackupDir(l.cfg.DataBackupPath, st)
+		if err != nil {
+			return fmt.Errorf("error while resolving data backup dir: %w", err)
+		}
+		// Record the destination first. A crash must never leave a published
+		// snapshot that the next launch cannot identify.
+		bz, err := json.Marshal(pendingBackup{Directory: dst, Command: l.backupCommand()})
+		if err != nil {
+			return err
+		}
+		if err := AtomicWriteFile(record, bz, 0o600); err != nil {
+			return fmt.Errorf("error recording pending backup: %w", err)
+		}
+		if err := os.Rename(tmpDir, dst); err != nil {
+			_ = os.Remove(record)
+			// Another node that shares the directory can take the name first.
+			if errors.Is(err, fs.ErrExist) {
+				continue
+			}
+			return fmt.Errorf("error while finalizing data backup: %w", err)
+		}
+		committed = true
 	}
-	committed = true
 
+	if unverifiedLink != "" {
+		l.logger.Warn("backup copied the symlink, not its target. Do not rely on this backup for linked data. See the README recovery steps before retrying", "path", unverifiedLink, "backup saved at", dst)
+		return nil
+	}
 	et := time.Now()
 	l.logger.Info("backup completed", "backup saved at", dst, "backup completion time", et, "time taken to complete backup", et.Sub(st))
 

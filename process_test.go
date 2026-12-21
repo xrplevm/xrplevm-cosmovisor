@@ -689,6 +689,293 @@ func TestBatchUpgradeWatcherStopsOnCancel(t *testing.T) {
 	}
 }
 
+func runBackupUpgrade(t *testing.T, cfg cosmovisor.Config, args ...string) (bool, error) {
+	t.Helper()
+	launcher, err := cosmovisor.NewLauncher(log.NewTestLogger(t), &cfg)
+	require.NoError(t, err)
+	return launcher.RunContext(t.Context(), args, nil, newBuffer(), newBuffer())
+}
+
+func failedPreUpgradeBackup(t *testing.T) (*cosmovisor.Config, string) {
+	t.Helper()
+	cfg := prepareConfig(t, filepath.Join(workDir, "testdata/validate"), cosmovisor.Config{
+		Name:           "dummyd",
+		PollInterval:   15 * time.Millisecond,
+		DataBackupPath: t.TempDir(),
+	})
+	data := filepath.Join(cfg.Home, "data")
+	db := filepath.Join(data, "stores", "application.db")
+	require.NoError(t, os.MkdirAll(db, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(db, "000002.ldb"), []byte("second"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(db, "000001.ldb"), []byte("first"), 0o600))
+	require.NoError(t, os.Symlink("stores/application.db", filepath.Join(data, "application.db")))
+
+	// A manual plan does not halt the chain. Each start can advance the state.
+	script := fmt.Sprintf(`#!/bin/sh
+printf x >> %q
+[ "$1" = start ] || exit 0
+[ "$2" != --help ] && [ "$2" != -h ] || exit 0
+printf x >> %q
+plan=%q
+[ -f "$plan" ] || echo '{"name":"chain2","height":49}' > "$plan"
+exec sleep 30
+`, filepath.Join(cfg.Home, "calls"), filepath.Join(data, "state"), cfg.UpgradeInfoFilePath())
+	require.NoError(t, os.WriteFile(cfg.GenesisBin(), []byte(script), 0o600))
+	addStatusCommand(t, cfg.GenesisBin(), 50)
+	require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), []byte("#!/bin/sh\nexit 30\n"), 0o600))
+
+	upgraded, err := runBackupUpgrade(t, *cfg, "start")
+	require.ErrorContains(t, err, "pre-upgrade command failed")
+	require.False(t, upgraded)
+	requireCurrentBin(t, cfg, cfg.GenesisBin())
+	entries, err := os.ReadDir(cfg.DataBackupPath)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	return cfg, filepath.Join(cfg.DataBackupPath, entries[0].Name())
+}
+
+func TestLaunchProcessRetryPendingBackup(t *testing.T) {
+	cfg, backup := failedPreUpgradeBackup(t)
+	cfg.Home += string(filepath.Separator)
+	upgraded, err := runBackupUpgrade(t, *cfg, "start")
+	require.ErrorContains(t, err, "pre-upgrade command failed")
+	require.False(t, upgraded)
+	requireCurrentBin(t, cfg, cfg.GenesisBin())
+
+	require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), []byte("#!/bin/sh\nexit 0\n"), 0o600))
+	for _, args := range [][]string{
+		{"start", "--home", cfg.Home},
+		{"--home", cfg.Home, "start"},
+		{"--log_no_color", "--home=" + cfg.Home, "start"},
+		{"--trace", "start"},
+		{"", "start"},
+		{"start", "--", "--help"},
+		{"start", "--help=false"},
+	} {
+		upgraded, err := runBackupUpgrade(t, *cfg, args...)
+		require.ErrorContains(t, err, "original start arguments", args)
+		require.ErrorContains(t, err, ".pending-backup-")
+		require.False(t, upgraded)
+	}
+	calls, err := os.ReadFile(filepath.Join(cfg.Home, "calls"))
+	require.NoError(t, err)
+	require.Equal(t, "x", string(calls), "only the initial launch should reach the old daemon")
+
+	diagnostic := *cfg
+	diagnostic.PollInterval = time.Hour
+	diagnostic.DataBackupPath = cfg.Home
+	for _, args := range [][]string{
+		{"version"},
+		{"status"},
+		{"keys", "show", "start"},
+		{"--home", "start", "status"},
+		{"start", "--help"},
+		{"start", "-h"},
+	} {
+		upgraded, err := runBackupUpgrade(t, diagnostic, args...)
+		require.NoError(t, err, args)
+		require.False(t, upgraded)
+	}
+	requireCurrentBin(t, cfg, cfg.GenesisBin())
+
+	upgraded, err = runBackupUpgrade(t, *cfg, "start")
+	require.NoError(t, err)
+	require.True(t, upgraded)
+	requireCurrentBin(t, cfg, cfg.UpgradeBin("chain2"))
+	entries, err := os.ReadDir(cfg.DataBackupPath)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	for _, dir := range []string{backup, filepath.Join(cfg.Home, "data")} {
+		state, err := os.ReadFile(filepath.Join(dir, "state"))
+		require.NoError(t, err)
+		require.Equal(t, "x", string(state))
+	}
+	db := filepath.Join(backup, "application.db")
+	target, err := os.Readlink(db)
+	require.NoError(t, err)
+	require.Equal(t, "stores/application.db", target)
+	for file, want := range map[string]string{"000001.ldb": "first", "000002.ldb": "second"} {
+		got, err := os.ReadFile(filepath.Join(db, file))
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
+	}
+}
+
+func TestLaunchProcessRejectInvalidPendingBackup(t *testing.T) {
+	for _, name := range []string{
+		"missing backup", "symlink to data", "missing file", "corrupt file", "changed nested file", "changed data",
+		"extra file", "hard link to data", "cross-linked files", "changed permissions", "changed link", "external links",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, backup := failedPreUpgradeBackup(t)
+			switch name {
+			case "missing backup":
+				require.NoError(t, os.RemoveAll(backup))
+			case "symlink to data":
+				require.NoError(t, os.RemoveAll(backup))
+				require.NoError(t, os.Symlink(filepath.Join(cfg.Home, "data"), backup))
+			case "missing file":
+				require.NoError(t, os.Remove(filepath.Join(backup, "state")))
+			case "corrupt file":
+				require.NoError(t, os.WriteFile(filepath.Join(backup, "state"), []byte("y"), 0o600))
+			case "changed nested file":
+				require.NoError(t, os.WriteFile(filepath.Join(backup, "stores", "application.db", "000001.ldb"), []byte("other"), 0o600))
+			case "changed data":
+				require.NoError(t, os.WriteFile(filepath.Join(cfg.Home, "data", "state"), []byte("y"), 0o600))
+			case "extra file":
+				require.NoError(t, os.WriteFile(filepath.Join(backup, "extra"), nil, 0o600))
+			case "hard link to data":
+				require.NoError(t, os.Remove(filepath.Join(backup, "state")))
+				require.NoError(t, os.Link(filepath.Join(cfg.Home, "data", "state"), filepath.Join(backup, "state")))
+			case "cross-linked files":
+				data := filepath.Join(cfg.Home, "data")
+				require.NoError(t, os.WriteFile(filepath.Join(data, "other"), []byte("first"), 0o600))
+				require.NoError(t, os.Link(filepath.Join(data, "stores", "application.db", "000001.ldb"), filepath.Join(backup, "other")))
+			case "changed permissions":
+				require.NoError(t, os.Chmod(filepath.Join(backup, "state"), 0o400))
+			case "changed link":
+				link := filepath.Join(backup, "application.db")
+				require.NoError(t, os.Remove(link))
+				require.NoError(t, os.Symlink("stores", link))
+			case "external links":
+				target := t.TempDir()
+				for _, dir := range []string{backup, filepath.Join(cfg.Home, "data")} {
+					require.NoError(t, os.Symlink(target, filepath.Join(dir, "external")))
+				}
+			}
+			require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), []byte("#!/bin/sh\nexit 0\n"), 0o600))
+			before, err := os.ReadDir(cfg.DataBackupPath)
+			require.NoError(t, err)
+			upgraded, err := runBackupUpgrade(t, *cfg, "start")
+			require.ErrorContains(t, err, "pending backup")
+			require.ErrorContains(t, err, backup)
+			require.False(t, upgraded)
+			requireCurrentBin(t, cfg, cfg.GenesisBin())
+			after, err := os.ReadDir(cfg.DataBackupPath)
+			require.NoError(t, err)
+			require.Len(t, after, len(before))
+		})
+	}
+}
+
+func TestLaunchProcessPendingBackupWithUnusablePlan(t *testing.T) {
+	for _, name := range []string{"unreadable", "invalid"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "unreadable" && os.Geteuid() == 0 {
+				t.Skip("root ignores file permissions")
+			}
+			cfg, _ := failedPreUpgradeBackup(t)
+			calls := filepath.Join(cfg.Home, "calls")
+			require.NoError(t, os.WriteFile(cfg.GenesisBin(), fmt.Appendf(nil, "#!/bin/sh\nprintf \"$1\" >> %q\n", calls), 0o600))
+			if name == "unreadable" {
+				require.NoError(t, os.Chmod(cfg.UpgradeInfoFilePath(), 0))
+			} else {
+				require.NoError(t, os.WriteFile(cfg.UpgradeInfoFilePath(), []byte(`{"name":"chain2"`), 0o600))
+			}
+
+			upgraded, err := runBackupUpgrade(t, *cfg, "start")
+			require.ErrorContains(t, err, cfg.UpgradeInfoFilePath())
+			require.ErrorContains(t, err, ".pending-backup-")
+			require.False(t, upgraded)
+			_, err = runBackupUpgrade(t, *cfg, "status")
+			require.NoError(t, err)
+			got, err := os.ReadFile(calls)
+			require.NoError(t, err)
+			require.Equal(t, "xstatus", string(got), "start must not reach the old daemon")
+		})
+	}
+}
+
+func TestLaunchProcessRetryWithMatchingRestoredData(t *testing.T) {
+	cfg, backup := failedPreUpgradeBackup(t)
+	for _, dir := range []string{backup, filepath.Join(cfg.Home, "data")} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "state"), []byte("restored"), 0o600))
+	}
+	require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), []byte("#!/bin/sh\nexit 0\n"), 0o600))
+	upgraded, err := runBackupUpgrade(t, *cfg, "start")
+	require.NoError(t, err)
+	require.True(t, upgraded)
+	requireCurrentBin(t, cfg, cfg.UpgradeBin("chain2"))
+	calls, err := os.ReadFile(filepath.Join(cfg.Home, "calls"))
+	require.NoError(t, err)
+	require.Equal(t, "x", string(calls))
+}
+
+func TestLaunchProcessDifferentPendingPlans(t *testing.T) {
+	for _, plan := range []string{`{"name":"chain2","height":50}`, `{"name":"chain2","height":49,"info":"replacement"}`} {
+		t.Run(plan, func(t *testing.T) {
+			cfg, backup := failedPreUpgradeBackup(t)
+			require.NoError(t, os.WriteFile(cfg.UpgradeInfoFilePath(), []byte(plan), 0o600))
+			require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), []byte("#!/bin/sh\nexit 0\n"), 0o600))
+			upgraded, err := runBackupUpgrade(t, *cfg, "start")
+			require.NoError(t, err)
+			require.True(t, upgraded)
+			entries, err := os.ReadDir(cfg.DataBackupPath)
+			require.NoError(t, err)
+			require.Len(t, entries, 2)
+			state, err := os.ReadFile(filepath.Join(backup, "state"))
+			require.NoError(t, err)
+			require.Equal(t, "x", string(state))
+		})
+	}
+}
+
+func TestLaunchProcessBackupLinkWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name, link, target string
+		args               []string
+		skip, early, late  bool
+	}{
+		{"data directory", ".", "", []string{"start"}, false, true, true},
+		{"external database", "application.db", "../volume", []string{"--trace", "start"}, false, true, true},
+		{"nested link", "stores/db", "../../volume", []string{"start"}, false, false, true},
+		{"internal database", "application.db", "stores", []string{"start"}, false, false, false},
+		{"backups disabled", "application.db", "../volume", []string{"start"}, true, false, false},
+		{"diagnostic", "application.db", "../volume", []string{"version"}, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := prepareConfig(t, filepath.Join(workDir, "testdata/validate"), cosmovisor.Config{
+				Name:             "dummyd",
+				PollInterval:     15 * time.Millisecond,
+				DataBackupPath:   t.TempDir(),
+				UnsafeSkipBackup: tc.skip,
+			})
+			data := filepath.Join(cfg.Home, "data")
+			volume := filepath.Join(cfg.Home, "volume")
+			require.NoError(t, os.Mkdir(filepath.Join(data, "stores"), 0o700))
+			if tc.link == "." {
+				require.NoError(t, os.Rename(data, volume))
+				require.NoError(t, os.Symlink(volume, data))
+			} else {
+				require.NoError(t, os.Mkdir(volume, 0o700))
+				require.NoError(t, os.Symlink(tc.target, filepath.Join(data, tc.link)))
+			}
+			script := fmt.Sprintf(`#!/bin/sh
+[ "$1" != version ] || exit 0
+echo '{"name":"chain2","height":49}' > %q
+exec sleep 30
+`, cfg.UpgradeInfoFilePath())
+			require.NoError(t, os.WriteFile(cfg.GenesisBin(), []byte(script), 0o600))
+			addStatusCommand(t, cfg.GenesisBin(), 49)
+			require.NoError(t, os.WriteFile(cfg.UpgradeBin("chain2"), []byte("#!/bin/sh\nexit 0\n"), 0o600))
+			logs := newBuffer()
+			launcher, err := cosmovisor.NewLauncher(log.NewLogger(logs), cfg)
+			require.NoError(t, err)
+			upgraded, err := launcher.RunContext(t.Context(), tc.args, nil, newBuffer(), newBuffer())
+			require.NoError(t, err)
+			require.Equal(t, tc.args[0] != "version", upgraded)
+			before, after, found := strings.Cut(logs.String(), "running app")
+			require.True(t, found)
+			require.Equal(t, tc.early, strings.Contains(before, "backup will copy the symlink"))
+			require.Equal(t, tc.late, strings.Contains(after, "backup copied the symlink"))
+			if tc.late {
+				require.Contains(t, after, filepath.Join(data, tc.link))
+				require.NotContains(t, after, "backup completed")
+			}
+		})
+	}
+}
+
 func TestDoBackupAtomicAndUniqueSameDay(t *testing.T) {
 	backupDir := t.TempDir()
 	staleTmp := filepath.Join(backupDir, ".data-backup-tmp-stale")

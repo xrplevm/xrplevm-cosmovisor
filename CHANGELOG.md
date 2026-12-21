@@ -64,6 +64,9 @@ Ref: https://keepachangelog.com/en/1.0.0/
 * Stage upgrade downloads for `run` and `prepare-upgrade` in unique `upgrades/%download-*` directories using a single-pass, context-aware, timeout-bounded downloader that enforces `DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM` on selected binary URLs, enables `.netrc` safely when present, avoids double-downloading archives, disables keep-alive pooling across retries, rejects symlinked `bin/` or daemon binaries in extracted archives and local copies, and checks for non-empty binaries.
 * Normalize upgrade names to lower case in `prepare-upgrade` unless `COSMOVISOR_DISABLE_RECASE=true`.
 * Ensure the upgrade binary is in place before running backups and hooks, and run app `pre-upgrade` before switching `current`.
+* Allow copy-on-write backups on supported filesystems. Compare the backup with the node data only when retrying a failed upgrade. Reuse a matching backup instead of making a full copy on every retry. Reject changed `start` arguments before the old daemon can modify the data.
+* Keep manual upgrade plans readable by the service user when root schedules or reschedules an upgrade. Preserve permissions when reinstalling an identical, usable plan so backup verification can succeed. Warn if permissions prevent the service from reading the plan.
+* Warn when backups copy links instead of external data. A failed upgrade with linked data can require operator intervention before retrying. Document how to resume a manual upgrade without starting the old daemon.
 
 ## v1.7.1 - 2025-01-12
 

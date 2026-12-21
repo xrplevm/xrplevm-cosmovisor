@@ -13,12 +13,17 @@ import (
 	"sync"
 	"time"
 
+	"cosmossdk.io/log/v2"
+
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 )
 
 var statusProbeTimeout = 5 * time.Second
 
 type fileWatcher struct {
+	logger           log.Logger
+	permissionDenied bool
+
 	daemonHome string
 	filename   string // full path to a watched file
 	interval   time.Duration
@@ -39,7 +44,7 @@ type fileWatcher struct {
 	disableRecase bool
 }
 
-func newUpgradeFileWatcher(cfg *Config) (*fileWatcher, error) {
+func newUpgradeFileWatcher(cfg *Config, logger log.Logger) (*fileWatcher, error) {
 	filename := cfg.UpgradeInfoFilePath()
 	if filename == "" {
 		return nil, errors.New("filename undefined")
@@ -61,6 +66,7 @@ func newUpgradeFileWatcher(cfg *Config) (*fileWatcher, error) {
 	}
 
 	return &fileWatcher{
+		logger:        logger,
 		daemonHome:    cfg.Home,
 		currentBin:    bin,
 		filename:      filenameAbs,
@@ -128,6 +134,21 @@ func (fw *fileWatcher) MonitorUpdate(currentUpgrade upgradetypes.Plan) <-chan st
 	return done
 }
 
+func (fw *fileWatcher) planReadError(err error, offline bool) error {
+	if !errors.Is(err, os.ErrPermission) {
+		fw.permissionDenied = false
+		return nil
+	}
+	if offline {
+		return err
+	}
+	if !fw.permissionDenied {
+		fw.logger.Warn("cannot read upgrade plan, check permissions for the service user", "path", fw.filename, "error", err)
+		fw.permissionDenied = true
+	}
+	return nil
+}
+
 func (fw *fileWatcher) checkUpdate(ctx context.Context, currentUpgrade upgradetypes.Plan, offline bool) (bool, error) {
 	if fw.needsUpdate {
 		return true, nil
@@ -138,7 +159,7 @@ func (fw *fileWatcher) checkUpdate(ctx context.Context, currentUpgrade upgradety
 
 	stat, err := os.Stat(fw.filename)
 	if err != nil {
-		return false, nil
+		return false, fw.planReadError(err, offline)
 	}
 
 	// check https://github.com/cosmos/cosmos-sdk/issues/21086
@@ -151,7 +172,7 @@ func (fw *fileWatcher) checkUpdate(ctx context.Context, currentUpgrade upgradety
 			time.Sleep(2 * time.Millisecond)
 			stat, err = os.Stat(fw.filename)
 			if err != nil {
-				return false, nil
+				return false, fw.planReadError(err, offline)
 			}
 			if stat.Size() > 0 {
 				break
@@ -162,15 +183,16 @@ func (fw *fileWatcher) checkUpdate(ctx context.Context, currentUpgrade upgradety
 		return false, nil
 	}
 
-	// no update if the file already exists and has not been modified
-	if !stat.ModTime().After(fw.lastModTime) {
+	// A successful stat alone does not mean read access has returned.
+	if !fw.permissionDenied && !stat.ModTime().After(fw.lastModTime) {
 		return false, nil
 	}
 
 	info, err := parseUpgradeInfoFile(fw.filename, fw.disableRecase)
 	if err != nil {
-		return false, nil
+		return false, fw.planReadError(err, offline)
 	}
+	fw.permissionDenied = false
 
 	if IsSkipUpgradeHeight(fw.appArgs, info) {
 		fw.lastModTime = stat.ModTime()
