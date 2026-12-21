@@ -14,5 +14,4 @@ cat > "$1" <<EOL
 }
 EOL
 
-sleep 0.1
-exit 1
+exec sleep 30

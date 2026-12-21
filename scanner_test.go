@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	dbm "github.com/cometbft/cometbft-db"
 	"github.com/stretchr/testify/require"
 
 	"cosmossdk.io/log/v2"
@@ -118,7 +117,9 @@ func TestFileWatcherSkipUpgradeStopRace(t *testing.T) {
 		fw.MonitorUpdate(upgradetypes.Plan{})
 		time.Sleep(2 * time.Millisecond)
 		fw.Stop()
-		require.False(t, fw.CheckUpdate(upgradetypes.Plan{}))
+		ready, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, true)
+		require.NoError(t, err)
+		require.False(t, ready)
 	}
 }
 
@@ -184,127 +185,97 @@ func TestFileWatcherStatusHeightTimesOut(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second)
 }
 
-func TestFileWatcherDBBackend(t *testing.T) {
-	cases := []struct {
-		name      string
-		script    string
-		expect    dbm.BackendType
-		expectErr string
-	}{
-		{
-			name:   "pebbledb with stderr warning",
-			script: "#!/bin/sh\necho 'WARN deprecated flag' >&2\necho '\"pebbledb\"'\n",
-			expect: dbm.BackendType("pebbledb"),
-		},
-		{
-			name:   "non-zero exit falls back to goleveldb",
-			script: "#!/bin/sh\necho 'unknown command' >&2\nexit 1\n",
-			expect: dbm.BackendType("goleveldb"),
-		},
-		{
-			name:      "invalid stdout returns parse error",
-			script:    "#!/bin/sh\necho '\"unterminated'\n",
-			expectErr: "parse db_backend output",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			bin := filepath.Join(home, "dummyd")
-			require.NoError(t, os.WriteFile(bin, []byte(tc.script), 0o600))
-			require.NoError(t, os.Chmod(bin, 0o700))
-
-			fw := &fileWatcher{
-				daemonHome: home,
-				currentBin: bin,
-				interval:   time.Hour,
-				cancel:     make(chan bool),
-				ticker:     time.NewTicker(time.Hour),
-			}
-			fw.MonitorUpdate(upgradetypes.Plan{})
-			fw.Stop()
-
-			got, err := fw.dbBackend()
-			if tc.expectErr != "" {
-				require.ErrorContains(t, err, tc.expectErr)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.expect, got)
-		})
-	}
+// WriteHeightDaemon serves status at a fixed height and runs command for other arguments.
+func WriteHeightDaemon(t *testing.T, bin string, height int, command string) {
+	t.Helper()
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = status ]; then
+    echo '{"sync_info":{"latest_block_height":"%d"}}'
+    exit 0
+fi
+exec %s
+`, height, command)
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(bin, 0o700))
 }
 
-func TestFileWatcherDBBackendTimesOut(t *testing.T) {
-	orig := statusProbeTimeout
-	statusProbeTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { statusProbeTimeout = orig })
-
+func TestFileWatcherOnlineWaitsForPlanHeight(t *testing.T) {
 	home := t.TempDir()
-	bin := filepath.Join(home, "dummyd")
-	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 60\n"), 0o600))
-	require.NoError(t, os.Chmod(bin, 0o700))
-
 	fw := &fileWatcher{
 		daemonHome: home,
-		currentBin: bin,
-		cancel:     make(chan bool),
+		filename:   filepath.Join(home, "upgrade-info.json"),
+		currentBin: filepath.Join(home, "dummyd"),
 	}
+	require.NoError(t, os.WriteFile(fw.filename, []byte(`{"name":"chain2","height":49}`), 0o600))
 
-	start := time.Now()
-	_, err := fw.dbBackend()
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, time.Since(start), 2*time.Second)
+	WriteHeightDaemon(t, fw.currentBin, 48, "sleep 30")
+	ready, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+	require.NoError(t, err)
+	require.False(t, ready, "upgrade at 49 must wait while the daemon is at 48")
+
+	WriteHeightDaemon(t, fw.currentBin, 49, "sleep 30")
+	ready, err = fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+	require.NoError(t, err)
+	require.True(t, ready)
 }
 
 func TestFileWatcherOnlineCheckAbortsWhenStopped(t *testing.T) {
-	upgradeFile := filepath.Join(t.TempDir(), "upgrade-info.json")
+	home := t.TempDir()
+	seedBlockStore(t, filepath.Join(home, "data"), "goleveldb", 49)
+	upgradeFile := filepath.Join(home, "upgrade-info.json")
 	require.NoError(t, os.WriteFile(upgradeFile, []byte(`{"name":"chain2","height":49}`), 0o600))
 
 	fw := &fileWatcher{
-		filename: upgradeFile,
-		interval: time.Hour,
-		cancel:   make(chan bool),
-		ticker:   time.NewTicker(time.Hour),
+		daemonHome: home,
+		filename:   upgradeFile,
+		interval:   time.Hour,
+		cancel:     make(chan bool),
+		ticker:     time.NewTicker(time.Hour),
 	}
 	fw.MonitorUpdate(upgradetypes.Plan{})
 	fw.Stop()
 
-	require.False(t, fw.checkUpdate(upgradetypes.Plan{}, false))
+	ready, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+	require.NoError(t, err)
+	require.False(t, ready)
 	require.False(t, fw.needsUpdate)
-	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
+
+	ready, err = fw.checkUpdate(t.Context(), upgradetypes.Plan{}, true)
+	require.NoError(t, err)
+	require.True(t, ready)
 }
 
-func TestParseDBBackend(t *testing.T) {
-	cases := []struct {
-		name      string
-		input     string
-		expect    dbm.BackendType
-		expectErr string
-	}{
-		{name: "quoted with newline", input: "\"goleveldb\"\n", expect: "goleveldb"},
-		{name: "literal string", input: "'pebbledb'\n", expect: "pebbledb"},
-		{name: "bare", input: "goleveldb\n", expect: "goleveldb"},
-		{name: "surrounding whitespace", input: "  \"rocksdb\"  \r\n", expect: "rocksdb"},
-		{name: "empty", input: "", expectErr: "empty db_backend value"},
-		{name: "empty quoted", input: "\"\"\n", expectErr: "empty db_backend value"},
-		{name: "extra output line", input: "\"goleveldb\"\nWARN extra line\n", expectErr: "db_backend output spans multiple lines"},
-		{name: "unterminated quote", input: "\"goleveldb", expectErr: "decode quoted db_backend value"},
-		{name: "invalid TOML escape", input: `"go\qleveldb"`, expectErr: "decode quoted db_backend value"},
-		{name: "escaped newline", input: "\"go\\nleveldb\"", expectErr: "db_backend output spans multiple lines"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseDBBackend([]byte(tc.input))
-			if tc.expectErr != "" {
-				require.ErrorContains(t, err, tc.expectErr)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.expect, got)
-		})
-	}
+func TestFileWatcherOfflineIgnoresAppliedPlan(t *testing.T) {
+	home := t.TempDir()
+	file := filepath.Join(home, "upgrade-info.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"name":"chain2","height":49}`), 0o600))
+
+	fw := &fileWatcher{daemonHome: home, filename: file}
+	current := upgradetypes.Plan{Name: "chain2", Height: 49}
+	ready, err := fw.checkUpdate(t.Context(), current, true)
+	require.NoError(t, err)
+	require.False(t, ready)
+}
+
+func TestFileWatcherAcceptsEarlierReplacementPlan(t *testing.T) {
+	home := t.TempDir()
+	seedBlockStore(t, filepath.Join(home, "data"), "goleveldb", 200)
+	file := filepath.Join(home, "upgrade-info.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"name":"v2","height":300}`), 0o600))
+	earlier := time.Unix(1, 0)
+	require.NoError(t, os.Chtimes(file, earlier, earlier))
+
+	fw := &fileWatcher{daemonHome: home, filename: file}
+	current := upgradetypes.Plan{Name: "v2", Height: 100}
+	ready, err := fw.checkUpdate(t.Context(), current, true)
+	require.NoError(t, err)
+	require.False(t, ready)
+
+	require.NoError(t, os.WriteFile(file, []byte(`{"name":"v3","height":200}`), 0o600))
+	ready, err = fw.checkUpdate(t.Context(), current, true)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, "v3", fw.currentInfo.Name)
 }
 
 func TestFileWatcherPartialUpgradeInfoDoesNotPanic(t *testing.T) {
@@ -312,21 +283,27 @@ func TestFileWatcherPartialUpgradeInfoDoesNotPanic(t *testing.T) {
 	require.NoError(t, os.WriteFile(upgradeFile, []byte(`{"name":"chain2"`), 0o600))
 
 	fw := &fileWatcher{
-		filename: upgradeFile,
-		interval: time.Millisecond,
-		cancel:   make(chan bool),
-		ticker:   time.NewTicker(time.Millisecond),
+		filename:   upgradeFile,
+		currentBin: filepath.Join(filepath.Dir(upgradeFile), "dummyd"),
+		interval:   time.Millisecond,
+		cancel:     make(chan bool),
+		ticker:     time.NewTicker(time.Millisecond),
 	}
+	WriteHeightDaemon(t, fw.currentBin, 49, "sleep 30")
 	defer fw.ticker.Stop()
 
 	require.NotPanics(t, func() {
-		require.False(t, fw.CheckUpdate(upgradetypes.Plan{}))
+		ready, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+		require.NoError(t, err)
+		require.False(t, ready)
 	})
 
 	require.NoError(t, os.WriteFile(upgradeFile, []byte(`{"name":"chain2","height":49}`), 0o600))
 	future := time.Now().Add(time.Second)
 	require.NoError(t, os.Chtimes(upgradeFile, future, future))
-	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	readyToUpgrade, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+	require.NoError(t, err)
+	require.True(t, readyToUpgrade)
 	require.Equal(t, "chain2", fw.currentInfo.Name)
 }
 
@@ -335,11 +312,13 @@ func TestFileWatcherEmptyUpgradeInfoRetry(t *testing.T) {
 	require.NoError(t, os.WriteFile(upgradeFile, nil, 0o600))
 
 	fw := &fileWatcher{
-		filename: upgradeFile,
-		interval: time.Millisecond,
-		cancel:   make(chan bool),
-		ticker:   time.NewTicker(time.Millisecond),
+		filename:   upgradeFile,
+		currentBin: filepath.Join(filepath.Dir(upgradeFile), "dummyd"),
+		interval:   time.Millisecond,
+		cancel:     make(chan bool),
+		ticker:     time.NewTicker(time.Millisecond),
 	}
+	WriteHeightDaemon(t, fw.currentBin, 49, "sleep 30")
 	defer fw.ticker.Stop()
 
 	ready := make(chan struct{})
@@ -351,7 +330,9 @@ func TestFileWatcherEmptyUpgradeInfoRetry(t *testing.T) {
 	}()
 	<-ready
 
-	require.True(t, fw.CheckUpdate(upgradetypes.Plan{}))
+	readyToUpgrade, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+	require.NoError(t, err)
+	require.True(t, readyToUpgrade)
 	require.NoError(t, <-done)
 	require.Equal(t, "chain2", fw.currentInfo.Name)
 }
@@ -369,7 +350,9 @@ func TestFileWatcherStatErrorDoesNotPanic(t *testing.T) {
 	defer fw.ticker.Stop()
 
 	require.NotPanics(t, func() {
-		require.False(t, fw.CheckUpdate(upgradetypes.Plan{}))
+		ready, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+		require.NoError(t, err)
+		require.False(t, ready)
 	})
 }
 
@@ -378,8 +361,7 @@ func TestWaitForUpgradeOrExitAwaitsKilledProcess(t *testing.T) {
 	genBin := filepath.Join(home, "cosmovisor", "genesis", "bin", "dummyd")
 	require.NoError(t, os.MkdirAll(filepath.Dir(genBin), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
-	require.NoError(t, os.WriteFile(genBin, []byte("#!/bin/sh\nexec sleep 30\n"), 0o600))
-	require.NoError(t, os.Chmod(genBin, 0o700))
+	WriteHeightDaemon(t, genBin, 10, "sleep 30")
 
 	cfg := &Config{
 		Home:             home,

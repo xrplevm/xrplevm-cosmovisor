@@ -33,6 +33,13 @@ func init() {
 	workDir, _ = os.Getwd()
 }
 
+// Keep the fixture's original behavior for all commands except status.
+func addStatusCommand(t *testing.T, bin string, height int) {
+	t.Helper()
+	require.NoError(t, os.Rename(bin, bin+".app"))
+	cosmovisor.WriteHeightDaemon(t, bin, height, `"$0.app" "$@"`)
+}
+
 // TestLaunchProcess will try running the script a few times and watch upgrades work properly
 // and args are passed through
 func TestLaunchProcess(t *testing.T) {
@@ -46,6 +53,7 @@ func TestLaunchProcess(t *testing.T) {
 			UnsafeSkipBackup: true,
 		},
 	)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 
 	logger := log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor")
 
@@ -132,6 +140,7 @@ func TestLaunchProcessPreUpgradeExitCode(t *testing.T) {
 					PreUpgradeMaxRetries: tc.maxRetries,
 				},
 			)
+			addStatusCommand(t, cfg.GenesisBin(), 49)
 			runsFile := filepath.Join(cfg.Home, "preupgrade-runs")
 			script := tc.script
 			if tc.expectRuns > 0 {
@@ -175,6 +184,7 @@ func TestLaunchProcessSkipUpgradeHeight(t *testing.T) {
 	require.NoError(t, err)
 
 	stdin, _ := os.Open(os.DevNull)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 	stdout := newBuffer()
 	args := []string{"--unsafe-skip-upgrades", "49", "1234", cfg.UpgradeInfoFilePath()}
 	doUpgrade, err := launcher.Run(args, stdin, stdout, newBuffer())
@@ -195,6 +205,7 @@ func TestLaunchProcessSignalAfterUpgrade(t *testing.T) {
 			UnsafeSkipBackup: true,
 		},
 	)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 
 	logger := log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor")
 
@@ -393,8 +404,9 @@ func TestLaunchProcessCancelDuringRestartDelay(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(genBin), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Dir(upBin), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
-	require.NoError(t, os.WriteFile(genBin, []byte("#!/bin/sh\nprintf '{\"name\":\"chain2\",\"height\":10}\\n' > \"$1\"\nexit 1\n"), 0o600))
+	require.NoError(t, os.WriteFile(genBin, []byte("#!/bin/sh\nprintf '{\"name\":\"chain2\",\"height\":10}\\n' > \"$1\"\nexec sleep 30\n"), 0o600))
 	require.NoError(t, os.Chmod(genBin, 0o700))
+	addStatusCommand(t, genBin, 10)
 	require.NoError(t, os.WriteFile(upBin, []byte("#!/bin/sh\nexit 0\n"), 0o600))
 	require.NoError(t, os.Chmod(upBin, 0o700))
 
@@ -693,6 +705,7 @@ func TestDoBackupAtomicAndUniqueSameDay(t *testing.T) {
 			DataBackupPath:   backupDir,
 		},
 	)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 	require.NoError(t, os.WriteFile(filepath.Join(cfg.Home, "data", "state.txt"), []byte("v1"), 0o600))
 
 	launcher, err := cosmovisor.NewLauncher(log.NewTestLogger(t), cfg)
@@ -746,6 +759,7 @@ func TestDoBackupErrorOnUnsearchableDir(t *testing.T) {
 			DataBackupPath:   backupDir,
 		},
 	)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 	require.NoError(t, os.Chmod(backupDir, 0o600))
 	t.Cleanup(func() { _ = os.Chmod(backupDir, 0o700) })
 
@@ -781,6 +795,7 @@ func TestPlanDisableRecase(t *testing.T) {
 			DisableRecase:    true,
 		},
 	)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 
 	logger := log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor")
 
@@ -842,6 +857,7 @@ func TestLaunchProcessWithRestartDelay(t *testing.T) {
 			UnsafeSkipBackup: true,
 		},
 	)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 
 	logger := log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor")
 
@@ -885,6 +901,7 @@ func TestPlanShutdownGrace(t *testing.T) {
 			ShutdownGrace:    2 * time.Second,
 		},
 	)
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 
 	logger := log.NewTestLogger(t).With(log.ModuleKey, "cosmosvisor")
 
@@ -951,6 +968,7 @@ func TestLaunchProcessWithDownloads(t *testing.T) {
 	)
 
 	logger := log.NewTestLogger(t).With(log.ModuleKey, "cosmovisor")
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 	upgradeFilename := cfg.UpgradeInfoFilePath()
 
 	// should run the genesis binary and produce expected output
@@ -979,6 +997,7 @@ func TestLaunchProcessWithDownloads(t *testing.T) {
 	require.Equal(t, rPath, currentBin)
 
 	// start chain2
+	addStatusCommand(t, currentBin, 936)
 	stdout.Reset()
 	stderr.Reset()
 	args = []string{"run", "--fast", upgradeFilename}
@@ -1033,6 +1052,7 @@ func TestLaunchProcessWithDownloadsAndMissingPreupgrade(t *testing.T) {
 	)
 
 	logger := log.NewTestLogger(t).With(log.ModuleKey, "cosmovisor")
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 	upgradeFilename := cfg.UpgradeInfoFilePath()
 
 	// should run the genesis binary and produce expected output
@@ -1076,6 +1096,7 @@ func TestLaunchProcessWithDownloadsAndPreupgrade(t *testing.T) {
 
 	buf := newBuffer() // inspect output using buf.String()
 	logger := log.NewLogger(buf).With(log.ModuleKey, "cosmovisor")
+	addStatusCommand(t, cfg.GenesisBin(), 49)
 	upgradeFilename := cfg.UpgradeInfoFilePath()
 
 	// should run the genesis binary and produce expected output
@@ -1107,6 +1128,7 @@ func TestLaunchProcessWithDownloadsAndPreupgrade(t *testing.T) {
 	require.FileExists(t, filepath.Join(cfg.Home, "upgrade_name_chain2_height_49"))
 
 	// start chain2
+	addStatusCommand(t, currentBin, 936)
 	stdout.Reset()
 	stderr.Reset()
 	args = []string{"run", "--fast", upgradeFilename}

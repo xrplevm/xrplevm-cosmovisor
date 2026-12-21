@@ -433,10 +433,12 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 // It returns (false, nil) if the process exited normally without triggering an upgrade. This is very unlikely
 // to happen with "start" but may happen with short-lived commands like `simd genesis export ...`
 func (l Launcher) WaitForUpgradeOrExit(cmd *exec.Cmd) (bool, error) {
+	l.fw.appArgs = cmd.Args[min(1, len(cmd.Args)):]
 	return l.waitForUpgradeOrExit(context.Background(), cmd)
 }
 
 func (l Launcher) waitForUpgradeOrExit(ctx context.Context, cmd *exec.Cmd) (bool, error) {
+	l.fw.dbEnv = daemonBlockStoreEnv(cmd)
 	currentUpgrade, err := l.cfg.UpgradeInfo()
 	if err != nil {
 		// upgrade info not found do nothing
@@ -492,7 +494,11 @@ func (l Launcher) waitForUpgradeOrExit(ctx context.Context, cmd *exec.Cmd) (bool
 		}
 		// the app x/upgrade causes a panic and the app can die before the filewatcher finds the
 		// update, so we need to recheck update-info file.
-		if !l.fw.CheckUpdate(currentUpgrade) {
+		ready, probeErr := l.fw.checkUpdate(ctx, currentUpgrade, true)
+		if probeErr != nil {
+			return false, errors.Join(cmdErr, probeErr)
+		}
+		if !ready {
 			return false, cmdErr
 		}
 	}

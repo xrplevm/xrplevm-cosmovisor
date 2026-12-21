@@ -11,20 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
 	"time"
-
-	dbm "github.com/cometbft/cometbft-db"
-	"github.com/cometbft/cometbft/store"
-	"github.com/pelletier/go-toml/v2"
 
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 )
 
-var (
-	errUntestAble      = errors.New("untestable")
-	statusProbeTimeout = 5 * time.Second
-)
+var statusProbeTimeout = 5 * time.Second
 
 type fileWatcher struct {
 	daemonHome string
@@ -35,6 +27,7 @@ type fileWatcher struct {
 	currentInfo upgradetypes.Plan
 	lastModTime time.Time
 	appArgs     []string
+	dbEnv       blockStoreEnv
 	cancel      chan bool
 	stopCtx     context.Context
 	stopCancel  context.CancelFunc
@@ -100,9 +93,7 @@ func (fw *fileWatcher) IsStop() bool {
 	}
 }
 
-// MonitorUpdate polls the filesystem to check for new upgrade currentInfo.
-// currentName is the name of currently running upgrade.  The check is rejected if it finds
-// an upgrade with the same name.
+// MonitorUpdate polls the upgrade file until a pending plan reaches its height.
 func (fw *fileWatcher) MonitorUpdate(currentUpgrade upgradetypes.Plan) <-chan struct{} {
 	fw.wg.Wait()
 	if fw.stopCancel != nil {
@@ -123,7 +114,7 @@ func (fw *fileWatcher) MonitorUpdate(currentUpgrade upgradetypes.Plan) <-chan st
 				if fw.IsStop() {
 					return
 				}
-				if fw.checkUpdate(currentUpgrade, false) {
+				if ready, _ := fw.checkUpdate(fw.stopCtx, currentUpgrade, false); ready {
 					done <- struct{}{}
 					return
 				}
@@ -137,24 +128,17 @@ func (fw *fileWatcher) MonitorUpdate(currentUpgrade upgradetypes.Plan) <-chan st
 	return done
 }
 
-// CheckUpdate reads update plan from file and checks if there is a new update request
-// currentName is the name of currently running upgrade. The check is rejected if it finds
-// an upgrade with the same name.
-func (fw *fileWatcher) CheckUpdate(currentUpgrade upgradetypes.Plan) bool {
-	return fw.checkUpdate(currentUpgrade, fw.IsStop())
-}
-
-func (fw *fileWatcher) checkUpdate(currentUpgrade upgradetypes.Plan, offline bool) bool {
+func (fw *fileWatcher) checkUpdate(ctx context.Context, currentUpgrade upgradetypes.Plan, offline bool) (bool, error) {
 	if fw.needsUpdate {
-		return true
+		return true, nil
 	}
 	if !offline && fw.IsStop() {
-		return false
+		return false, nil
 	}
 
 	stat, err := os.Stat(fw.filename)
 	if err != nil {
-		return false
+		return false, nil
 	}
 
 	// check https://github.com/cosmos/cosmos-sdk/issues/21086
@@ -162,12 +146,12 @@ func (fw *fileWatcher) checkUpdate(currentUpgrade upgradetypes.Plan, offline boo
 	if stat.Size() == 0 {
 		for range 10 {
 			if !offline && fw.IsStop() {
-				return false
+				return false, nil
 			}
 			time.Sleep(2 * time.Millisecond)
 			stat, err = os.Stat(fw.filename)
 			if err != nil {
-				return false
+				return false, nil
 			}
 			if stat.Size() > 0 {
 				break
@@ -175,83 +159,64 @@ func (fw *fileWatcher) checkUpdate(currentUpgrade upgradetypes.Plan, offline boo
 		}
 	}
 	if stat.Size() == 0 {
-		return false
+		return false, nil
 	}
 
 	// no update if the file already exists and has not been modified
 	if !stat.ModTime().After(fw.lastModTime) {
-		return false
+		return false, nil
 	}
 
 	info, err := parseUpgradeInfoFile(fw.filename, fw.disableRecase)
 	if err != nil {
-		return false
+		return false, nil
 	}
 
 	if IsSkipUpgradeHeight(fw.appArgs, info) {
 		fw.lastModTime = stat.ModTime()
-		return false
+		return false, nil
 	}
 
 	if !offline && fw.IsStop() {
-		return false
+		return false, nil
 	}
 
-	// file exist but too early in height
-	currentHeight, err := fw.checkHeight(offline)
-	if (err != nil || currentHeight < info.Height) && !errors.Is(err, errUntestAble) { // ignore this check for tests
-		return false
-	}
-
-	if !offline && fw.IsStop() {
-		return false
-	}
-
-	if !fw.initialized {
-		// daemon has restarted
+	// A future plan can reuse the running name. Only the applied height is known.
+	if !fw.initialized && info.Height <= currentUpgrade.Height && strings.EqualFold(currentUpgrade.Name, info.Name) {
 		fw.initialized = true
-		fw.currentInfo = info
+		fw.currentInfo = currentUpgrade
 		fw.lastModTime = stat.ModTime()
-
-		// Heuristic: Daemon has restarted, so we don't know if we successfully
-		// downloaded the upgrade or not. So we try to compare the running upgrade
-		// name (read from the cosmovisor file) with the upgrade info.
-		if !strings.EqualFold(currentUpgrade.Name, fw.currentInfo.Name) {
-			fw.needsUpdate = true
-			return true
-		}
+		return false, nil
+	}
+	if fw.initialized && info.Height <= fw.currentInfo.Height {
+		return false, nil
 	}
 
-	if info.Height > fw.currentInfo.Height {
-		fw.currentInfo = info
-		fw.lastModTime = stat.ModTime()
-		fw.needsUpdate = true
-		return true
-	}
-
-	return false
-}
-
-// checkHeight checks if the current block height
-func (fw *fileWatcher) checkHeight(offline bool) (int64, error) {
-	if testing.Testing() { // we cannot test the command in the test environment
-		return 0, errUntestAble
-	}
-
+	var height int64
 	if offline {
-		backend, err := fw.dbBackend()
-		if err != nil {
-			return 0, err
-		}
-		blockStoreDB, err := dbm.NewDB("blockstore", backend, filepath.Join(fw.daemonHome, "data"))
-		if err != nil {
-			return 0, err
-		}
-		defer blockStoreDB.Close()
-		return store.NewBlockStore(blockStoreDB).Height(), nil
+		height, err = fw.offlineHeight(ctx)
+	} else {
+		height, err = fw.statusHeight()
+	}
+	if err != nil {
+		return false, err
+	}
+	if height < info.Height {
+		return false, nil
 	}
 
-	return fw.statusHeight()
+	if !offline && fw.IsStop() {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	fw.initialized = true
+	fw.currentInfo = info
+	fw.lastModTime = stat.ModTime()
+	fw.needsUpdate = true
+	return true, nil
 }
 
 func (fw *fileWatcher) statusHeight() (int64, error) {
@@ -290,54 +255,6 @@ func (fw *fileWatcher) statusHeight() (int64, error) {
 	}
 
 	return 0, errors.New("latest block height is empty")
-}
-
-func (fw *fileWatcher) dbBackend() (dbm.BackendType, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), statusProbeTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, fw.currentBin, "config", "get", "config", "db_backend", "--home", fw.daemonHome) //nolint:gosec // we want to execute the config command
-	cmd.WaitDelay = time.Second
-	result, err := cmd.Output()
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", fmt.Errorf("query db_backend: %w", ctxErr)
-		}
-		result = []byte("goleveldb") // set default value, old version may not have config command
-	}
-	backend, err := parseDBBackend(result)
-	if err != nil {
-		return "", fmt.Errorf("parse db_backend output %q: %w", result, err)
-	}
-	return backend, nil
-}
-
-// parseDBBackend extracts the db_backend value from `<daemon> config get config db_backend`.
-// Newer SDK versions print it TOML-quoted (e.g. "goleveldb"\n); older ones may print it bare.
-func parseDBBackend(out []byte) (dbm.BackendType, error) {
-	value := strings.TrimSpace(string(out))
-	if value == "" {
-		return "", errors.New("empty db_backend value")
-	}
-	if strings.ContainsAny(value, "\r\n") {
-		return "", errors.New("db_backend output spans multiple lines")
-	}
-	if value[0] == '"' || value[0] == '\'' {
-		var doc struct {
-			V string `toml:"v"`
-		}
-		if err := toml.Unmarshal([]byte("v = "+value), &doc); err != nil {
-			return "", fmt.Errorf("decode quoted db_backend value: %w", err)
-		}
-		value = doc.V
-	}
-	if value == "" {
-		return "", errors.New("empty db_backend value")
-	}
-	if strings.ContainsAny(value, "\r\n") {
-		return "", errors.New("db_backend output spans multiple lines")
-	}
-	return dbm.BackendType(value), nil
 }
 
 func parseUpgradeInfoFile(filename string, disableRecase bool) (upgradetypes.Plan, error) {

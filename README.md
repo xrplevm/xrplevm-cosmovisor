@@ -208,7 +208,7 @@ The following heuristic is applied to detect the upgrade:
 * When starting, `cosmovisor` doesn't know much about currently running upgrade, except the binary which is `current/bin/`. It tries to read the `current/upgrade-info.json` file to get information about the current upgrade name.
 * If neither `cosmovisor/current/upgrade-info.json` nor `data/upgrade-info.json` exist, then `cosmovisor` will wait for `data/upgrade-info.json` file to trigger an upgrade.
 * If `cosmovisor/current/upgrade-info.json` doesn't exist but `data/upgrade-info.json` exists, then `cosmovisor` assumes that whatever is in `data/upgrade-info.json` is a valid upgrade request. In this case `cosmovisor` tries immediately to make an upgrade according to the `name` attribute in `data/upgrade-info.json`.
-* Otherwise, `cosmovisor` waits for changes in `upgrade-info.json`. As soon as a new upgrade name is recorded in the file, `cosmovisor` will trigger an upgrade mechanism.
+* Otherwise, `cosmovisor` watches `upgrade-info.json` for a new plan. If a manual plan reuses the running upgrade's name at a later height, `cosmovisor` waits for that height. If another plan replaces it, `cosmovisor` checks the replacement's height instead.
 * If the height in `data/upgrade-info.json` is given to the app with `--unsafe-skip-upgrades`, `cosmovisor` leaves the app running. The file stays on disk after the skip. If you start the node later without the flag, `cosmovisor` tries the skipped upgrade. Before you start without the flag, stop the node and read `data/upgrade-info.json`. Remove it only if it still has the name and the height of the skipped plan: a batch upgrade or `add-upgrade` can replace it with a different plan.
 
 When the upgrade mechanism is triggered, `cosmovisor` will:
@@ -321,6 +321,12 @@ If either directory contains files, leave the directories in place. To install a
 
 * If the file is absent, run `cosmovisor add-upgrade v2 ./build/simd`.
 * If the file is empty or otherwise invalid, first confirm that `cosmovisor/current` does not point to `upgrades/v2`. Save a copy of the invalid file outside the upgrade directory. Then run `cosmovisor add-upgrade v2 ./build/simd --force`. Never use `--force` to replace the active executable before the upgrade height.
+
+### Checking the Height After a Daemon Failure
+
+If the daemon exits with an error before `cosmovisor` detects the upgrade, `cosmovisor` checks the height in the CometBFT block store in read-only mode. The exception is a GoLevelDB store that the crash left with two journals: `cosmovisor` recovers it to read the height. This check supports GoLevelDB and PebbleDB. Set `DAEMON_HOME` to the node's home directory.
+
+For `db_backend` and `db_dir`, command-line flags take precedence over daemon environment variables, then `config/config.toml`, then CometBFT defaults. The variable prefix comes from the executable name after resolving symbolic links (for example, `EXRPD_DB_DIR` for `exrpd`). A custom `db_dir` does not move `data/upgrade-info.json`. Back up any database outside `DAEMON_HOME/data` separately.
 
 ### Waiting for the Upgrade Binary
 

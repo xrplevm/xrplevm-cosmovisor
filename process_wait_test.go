@@ -36,11 +36,13 @@ type launchResult struct {
 
 func prepareWaitConfig(t *testing.T) *cosmovisor.Config {
 	t.Helper()
-	return prepareConfig(t, filepath.Join(workDir, "testdata/wait"), cosmovisor.Config{
+	cfg := prepareConfig(t, filepath.Join(workDir, "testdata/wait"), cosmovisor.Config{
 		Name:             "autod",
 		PollInterval:     15 * time.Millisecond,
 		UnsafeSkipBackup: true,
 	})
+	addStatusCommand(t, cfg.GenesisBin(), 49)
+	return cfg
 }
 
 func launchWaitFixture(t *testing.T, ctx context.Context, cfg *cosmovisor.Config, logger log.Logger, binaryURL string) <-chan launchResult {
