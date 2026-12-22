@@ -410,6 +410,13 @@ func (l Launcher) upgrade(ctx context.Context) (bool, error) {
 		}
 	}
 
+	// The chain can rewrite a manual plan, for example to add the binary URLs,
+	// after the watcher reads it.
+	latest, err := parseUpgradeInfoFile(l.cfg.UpgradeInfoFilePath(), l.cfg.DisableRecase)
+	if err == nil && latest.Name == l.fw.currentInfo.Name && latest.Height == l.fw.currentInfo.Height {
+		l.fw.currentInfo = latest
+	}
+
 	if err := waitForUpgradeBinary(ctx, l.logger, l.cfg, l.fw.currentInfo); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
@@ -519,6 +526,10 @@ func (l Launcher) waitForUpgradeOrExit(ctx context.Context, cmd *exec.Cmd) (bool
 		// no error -> command exits normally (eg. short command like `gaiad version`)
 		if cmdErr == nil {
 			return false, nil
+		}
+		// A failed diagnostic command, such as status, must not start the upgrade.
+		if !isStartCommand(l.fw.appArgs) {
+			return false, cmdErr
 		}
 		// the app x/upgrade causes a panic and the app can die before the filewatcher finds the
 		// update, so we need to recheck update-info file.

@@ -264,7 +264,7 @@ Run `add-upgrade` as the service user so the node can write to the upgrade direc
 
 If you reinstall the binary with `--force` and repeat `--upgrade-height`, `cosmovisor` preserves the permissions of a byte-for-byte identical, usable plan. For example, when root transfers an existing `0755` plan to the service user, the mode stays `0755` so that it still matches the pending backup.
 
-If the service cannot read the plan, `cosmovisor` logs a warning and keeps polling. Correct the permissions before the scheduled height. If scheduling fails after the binary was installed, check the existing plan and binary before retrying. To replace only the binary, omit `--upgrade-height` so the plan and its permissions stay unchanged.
+If the service cannot read the plan or its content is invalid, `cosmovisor` logs a warning and keeps polling. Correct the plan or its permissions before the scheduled height. If scheduling fails after the binary was installed, check the existing plan and binary before retrying. To replace only the binary, omit `--upgrade-height` so the plan and its permissions stay unchanged.
 
 > [!WARNING]
 > `--upgrade-height` creates an `upgrade-info.json` file. This means if a chain upgrade via governance proposal is executed before the specified height with `--upgrade-height`, the governance proposal will overwrite the `upgrade-info.json` plan created by `add-upgrade --upgrade-height <height>`.
@@ -365,7 +365,7 @@ If either directory contains files, leave the directories in place. To install a
 
 ### Checking the Height After a Daemon Failure
 
-If the daemon exits with an error before `cosmovisor` detects the upgrade, `cosmovisor` checks the height in the CometBFT block store in read-only mode. The exception is a GoLevelDB store that the crash left with two journals: `cosmovisor` recovers it to read the height. This check supports GoLevelDB and PebbleDB. Set `DAEMON_HOME` to the node's home directory.
+If the daemon's `start` command exits with an error before `cosmovisor` detects the upgrade, `cosmovisor` checks the height in the CometBFT block store in read-only mode. The exception is a GoLevelDB store that the crash left with two journals: `cosmovisor` recovers it to read the height. This check supports GoLevelDB and PebbleDB. Set `DAEMON_HOME` to the node's home directory.
 
 For `db_backend` and `db_dir`, command-line flags take precedence over daemon environment variables, then `config/config.toml`, then CometBFT defaults. The variable prefix comes from the executable name after resolving symbolic links (for example, `EXRPD_DB_DIR` for `exrpd`). A custom `db_dir` does not move `data/upgrade-info.json`. Back up any database outside `DAEMON_HOME/data` separately.
 

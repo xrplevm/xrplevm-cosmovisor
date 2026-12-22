@@ -1,6 +1,7 @@
 package cosmovisor
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -24,6 +25,7 @@ func TestLauncherOfflineHeight(t *testing.T) {
 	cases := []struct {
 		name, config       string
 		envDir, envBackend string
+		command            string
 		args               []string
 		dir                string
 		backend            dbm.BackendType
@@ -50,6 +52,7 @@ func TestLauncherOfflineHeight(t *testing.T) {
 			dir:  "alternate", backend: dbm.GoLevelDBBackend, height: 49,
 		},
 		{name: "below upgrade height", dir: "data", backend: dbm.GoLevelDBBackend, height: 48, expectErr: "exit status 1"},
+		{name: "status command", command: "status", dir: "data", backend: dbm.GoLevelDBBackend, height: 49, expectErr: "exit status 1"},
 		{name: "missing store", expectErr: "blockstore.db"},
 		{name: "missing directory", args: []string{"--db_dir=absent", "--db_backend", "pebbledb"}, expectErr: "absent"},
 		{name: "unsupported backend", args: []string{"--db_backend", "memdb"}, expectErr: "memdb"},
@@ -90,7 +93,7 @@ func TestLauncherOfflineHeight(t *testing.T) {
 			launcher, err := NewLauncher(log.NewTestLogger(t), cfg)
 			require.NoError(t, err)
 			before := snapshotStore(t, home, absolute)
-			ready, err := launcher.RunContext(t.Context(), append([]string{"start"}, tc.args...), nil, nil, nil)
+			ready, err := launcher.RunContext(t.Context(), append([]string{cmp.Or(tc.command, "start")}, tc.args...), nil, nil, nil)
 			require.Equal(t, before, snapshotStore(t, home, absolute))
 			if tc.expectErr != "" {
 				require.False(t, ready)
@@ -122,8 +125,8 @@ func TestWaitForUpgradeOrExitUsesChildBlockStore(t *testing.T) {
 		cmd  *exec.Cmd
 		env  []string
 	}{
-		{name: "linked executable", cmd: exec.Command("./exrpd"), env: []string{"EXRPD_11_DB_DIR=blocks"}},
-		{name: "flags override environment", cmd: exec.Command("./exrpd", "--db_dir", "blocks"), env: []string{"EXRPD_11_DB_DIR=data"}},
+		{name: "linked executable", cmd: exec.Command("./exrpd", "start"), env: []string{"EXRPD_11_DB_DIR=blocks"}},
+		{name: "flags override environment", cmd: exec.Command("./exrpd", "start", "--db_dir", "blocks"), env: []string{"EXRPD_11_DB_DIR=data"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			launcher, err := NewLauncher(log.NewTestLogger(t), cfg)

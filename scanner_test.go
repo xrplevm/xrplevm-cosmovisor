@@ -186,6 +186,30 @@ func TestFileWatcherStatusHeightTimesOut(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second)
 }
 
+func TestFileWatcherWarnsWhenStatusKeepsFailing(t *testing.T) {
+	origTimeout, origInterval := statusProbeTimeout, warnInterval
+	statusProbeTimeout, warnInterval = 20*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { statusProbeTimeout, warnInterval = origTimeout, origInterval })
+
+	cfg := &Config{Home: t.TempDir(), Name: "dummyd", PollInterval: 10 * time.Millisecond}
+	require.NoError(t, os.MkdirAll(filepath.Join(cfg.Home, "data"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg.GenesisBin()), 0o755))
+	require.NoError(t, os.WriteFile(cfg.GenesisBin(), []byte("#!/bin/sh\nexec sleep 60\n"), 0o600))
+	require.NoError(t, os.Chmod(cfg.GenesisBin(), 0o700))
+	require.NoError(t, os.WriteFile(cfg.UpgradeInfoFilePath(), []byte(`{"name":"chain2","height":49}`), 0o600))
+
+	var logs bytes.Buffer
+	launcher, err := NewLauncher(log.NewLogger(&logs), cfg)
+	require.NoError(t, err)
+	launcher.fw.MonitorUpdate(upgradetypes.Plan{})
+	time.Sleep(time.Second)
+	launcher.fw.Stop()
+	warnings := strings.Count(logs.String(), "cannot get the block height")
+	require.Positive(t, warnings)
+	require.LessOrEqual(t, warnings, 3)
+	require.Contains(t, logs.String(), context.DeadlineExceeded.Error())
+}
+
 // WriteHeightDaemon serves status at a fixed height and runs command for other arguments.
 func WriteHeightDaemon(t *testing.T, bin string, height int, command string) {
 	t.Helper()
@@ -386,6 +410,35 @@ func TestFileWatcherPlanPermissions(t *testing.T) {
 	require.True(t, ready)
 }
 
+func TestFileWatcherWarnsAboutInvalidPlan(t *testing.T) {
+	cfg := &Config{Home: t.TempDir(), Name: "dummyd", PollInterval: time.Hour}
+	file := cfg.UpgradeInfoFilePath()
+	require.NoError(t, os.Mkdir(filepath.Dir(file), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg.GenesisBin()), 0o755))
+	WriteHeightDaemon(t, cfg.GenesisBin(), 49, "sleep 30")
+	require.NoError(t, os.WriteFile(file, []byte(`{"name":"chain2","height":"49"}`), 0o600))
+
+	var logs bytes.Buffer
+	launcher, err := NewLauncher(log.NewLogger(&logs), cfg)
+	require.NoError(t, err)
+	fw := launcher.fw
+	defer fw.ticker.Stop()
+	// The first poll can read a partial write, and later polls must not repeat the warning.
+	for _, warnings := range []int{0, 1, 1} {
+		ready, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+		require.NoError(t, err)
+		require.False(t, ready)
+		require.Equal(t, warnings, strings.Count(logs.String(), "invalid upgrade plan"))
+	}
+	_, err = fw.checkUpdate(t.Context(), upgradetypes.Plan{}, true)
+	require.ErrorContains(t, err, "cannot unmarshal")
+
+	require.NoError(t, os.WriteFile(file, []byte(`{"name":"chain2","height":49}`), 0o600))
+	ready, err := fw.checkUpdate(t.Context(), upgradetypes.Plan{}, false)
+	require.NoError(t, err)
+	require.True(t, ready)
+}
+
 func TestFileWatcherStatErrorDoesNotPanic(t *testing.T) {
 	notADir := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
@@ -513,6 +566,40 @@ func TestLauncherStopsIfAppliedUpgradeIsUnreadable(t *testing.T) {
 	require.ErrorContains(t, err, "applied upgrade")
 	require.False(t, doUpgrade)
 	require.NoFileExists(t, started)
+}
+
+func TestLauncherUsesPlanRewrittenByDaemon(t *testing.T) {
+	home := t.TempDir()
+	genBin := filepath.Join(home, "cosmovisor", "genesis", "bin", "dummyd")
+	release := filepath.Join(t.TempDir(), "dummyd")
+	require.NoError(t, os.MkdirAll(filepath.Dir(genBin), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "data"), 0o755))
+	require.NoError(t, os.WriteFile(release, []byte("#!/bin/sh\nexit 0\n"), 0o600))
+
+	cfg := &Config{
+		Home:                  home,
+		Name:                  "dummyd",
+		PollInterval:          15 * time.Millisecond,
+		AllowDownloadBinaries: true,
+		DataBackupPath:        t.TempDir(),
+	}
+	t.Chdir(cfg.Root())
+	require.NoError(t, os.WriteFile(cfg.UpgradeInfoFilePath(), []byte(`{"name":"chain2","height":10}`), 0o600))
+	info := fmt.Sprintf(`{"binaries":{"any":"file://%s"}}`, release)
+	chainPlan := fmt.Sprintf(`{"name":"chain2","height":10,"info":%q}`, info)
+	// The chain writes its own plan after the watcher reads the manual plan.
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = status ]; then\n    echo '%s' > %q\n    echo '{\"sync_info\":{\"latest_block_height\":\"10\"}}'\n    exit 0\nfi\nexec sleep 30\n", chainPlan, cfg.UpgradeInfoFilePath())
+	require.NoError(t, os.WriteFile(genBin, []byte(script), 0o600))
+	require.NoError(t, os.Chmod(genBin, 0o700))
+
+	launcher, err := NewLauncher(log.NewTestLogger(t), cfg)
+	require.NoError(t, err)
+	doUpgrade, err := launcher.Run([]string{"start"}, nil, nil, nil)
+	require.NoError(t, err)
+	require.True(t, doUpgrade)
+	applied, err := cfg.UpgradeInfo()
+	require.NoError(t, err)
+	require.Equal(t, info, applied.Info)
 }
 
 func TestWaitForUpgradeOrExitSkipsCheckUpdateOnCancel(t *testing.T) {

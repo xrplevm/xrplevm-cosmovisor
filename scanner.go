@@ -18,11 +18,17 @@ import (
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 )
 
-var statusProbeTimeout = 5 * time.Second
+var (
+	statusProbeTimeout = 30 * time.Second
+	warnInterval       = time.Minute
+)
 
 type fileWatcher struct {
 	logger           log.Logger
 	permissionDenied bool
+	statusWarnAt     time.Time // when to warn if status still fails, zero if it works
+	planInvalid      bool
+	planWarnAt       time.Time
 
 	daemonHome string
 	filename   string // full path to a watched file
@@ -110,6 +116,7 @@ func (fw *fileWatcher) MonitorUpdate(currentUpgrade upgradetypes.Plan) <-chan st
 	fw.cancel = make(chan bool)
 	fw.stopCtx, fw.stopCancel = context.WithCancel(context.Background())
 	fw.needsUpdate = false
+	fw.statusWarnAt = time.Time{}
 
 	fw.wg.Add(1)
 	go func() {
@@ -120,7 +127,9 @@ func (fw *fileWatcher) MonitorUpdate(currentUpgrade upgradetypes.Plan) <-chan st
 				if fw.IsStop() {
 					return
 				}
-				if ready, _ := fw.checkUpdate(fw.stopCtx, currentUpgrade, false); ready {
+				ready, err := fw.checkUpdate(fw.stopCtx, currentUpgrade, false)
+				fw.warnStatusError(err)
+				if ready {
 					done <- struct{}{}
 					return
 				}
@@ -134,17 +143,46 @@ func (fw *fileWatcher) MonitorUpdate(currentUpgrade upgradetypes.Plan) <-chan st
 	return done
 }
 
+// Status fails for a while when the daemon starts, so warn only if it keeps failing.
+func (fw *fileWatcher) warnStatusError(err error) {
+	now := time.Now()
+	switch {
+	case err == nil:
+		fw.statusWarnAt = time.Time{}
+	case fw.statusWarnAt.IsZero():
+		fw.statusWarnAt = now.Add(warnInterval)
+	case !now.Before(fw.statusWarnAt) && !fw.IsStop():
+		fw.logger.Warn("cannot get the block height from the daemon, the pending upgrade cannot be detected", "path", fw.filename, "error", err)
+		fw.statusWarnAt = now.Add(warnInterval)
+	}
+}
+
 func (fw *fileWatcher) planReadError(err error, offline bool) error {
-	if !errors.Is(err, os.ErrPermission) {
+	denied := errors.Is(err, os.ErrPermission)
+	if !denied {
 		fw.permissionDenied = false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		fw.planInvalid = false
 		return nil
 	}
 	if offline {
-		return err
+		return fmt.Errorf("cannot use upgrade plan %q: %w", fw.filename, err)
 	}
-	if !fw.permissionDenied {
-		fw.logger.Warn("cannot read upgrade plan, check permissions for the service user", "path", fw.filename, "error", err)
-		fw.permissionDenied = true
+	if denied {
+		if !fw.permissionDenied {
+			fw.logger.Warn("cannot read upgrade plan, check permissions for the service user", "path", fw.filename, "error", err)
+			fw.permissionDenied = true
+		}
+		return nil
+	}
+	// The first failure can come from a plan that is still being written.
+	if !fw.planInvalid {
+		fw.planInvalid = true
+		fw.planWarnAt = time.Time{}
+	} else if now := time.Now(); !now.Before(fw.planWarnAt) {
+		fw.logger.Warn("invalid upgrade plan, the upgrade cannot be detected until it is corrected", "path", fw.filename, "error", err)
+		fw.planWarnAt = now.Add(warnInterval)
 	}
 	return nil
 }
@@ -193,6 +231,7 @@ func (fw *fileWatcher) checkUpdate(ctx context.Context, currentUpgrade upgradety
 		return false, fw.planReadError(err, offline)
 	}
 	fw.permissionDenied = false
+	fw.planInvalid = false
 
 	if IsSkipUpgradeHeight(fw.appArgs, info) {
 		fw.lastModTime = stat.ModTime()
@@ -253,6 +292,9 @@ func (fw *fileWatcher) statusHeight() (int64, error) {
 	cmd.WaitDelay = time.Second
 	result, err := cmd.Output()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, fmt.Errorf("%w: %w", ctxErr, err)
+		}
 		return 0, err
 	}
 
