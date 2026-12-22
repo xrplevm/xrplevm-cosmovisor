@@ -629,7 +629,7 @@ func TestWaitForUpgradeOrExitSkipsCheckUpdateOnCancel(t *testing.T) {
 	require.NoError(t, cmd.Start())
 
 	needsUpdate, err := launcher.waitForUpgradeOrExit(ctx, cmd)
-	require.NoError(t, err)
+	require.EqualError(t, err, "exit status 1")
 	require.False(t, needsUpdate)
 	require.False(t, launcher.fw.needsUpdate)
 }
@@ -874,7 +874,7 @@ func TestRunStepCommandWaitDelay(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := runStepCommand(ctx, dir, scriptPath)
+		_, err := runStepCommand(ctx, log.NewNopLogger(), dir, scriptPath)
 		errCh <- err
 	}()
 
@@ -892,6 +892,49 @@ func TestRunStepCommandWaitDelay(t *testing.T) {
 		require.Less(t, time.Since(start), 2*time.Second)
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "runStepCommand did not respect WaitDelay when grandchild kept stdout open")
+	}
+}
+
+func TestRunStepCommandBackgroundChild(t *testing.T) {
+	origDelay, origInterval := stepCommandWaitDelay, warnInterval
+	stepCommandWaitDelay, warnInterval = 100*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { stepCommandWaitDelay, warnInterval = origDelay, origInterval })
+
+	for _, tc := range []struct {
+		name  string
+		sleep string
+		stop  bool
+	}{
+		{name: "waits for the child", sleep: "0.5"},
+		{name: "stop request ends the wait", sleep: "30", stop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			scriptPath := filepath.Join(dir, "hook.sh")
+			script := fmt.Sprintf("#!/bin/sh\n(sleep %s; touch child-done) &\necho ok\n", tc.sleep)
+			require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o600))
+			require.NoError(t, os.Chmod(scriptPath, 0o700))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.stop {
+				time.AfterFunc(300*time.Millisecond, cancel)
+			}
+			start := time.Now()
+			var logs bytes.Buffer
+			out, err := runStepCommand(ctx, log.NewLogger(&logs), dir, scriptPath)
+			require.Less(t, time.Since(start), 5*time.Second)
+			require.Contains(t, logs.String(), "still waiting")
+			require.Contains(t, logs.String(), scriptPath)
+			if tc.stop {
+				require.ErrorIs(t, err, context.Canceled)
+				require.NoFileExists(t, filepath.Join(dir, "child-done"))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "ok\n", string(out))
+			require.FileExists(t, filepath.Join(dir, "child-done"))
+		})
 	}
 }
 
@@ -921,7 +964,7 @@ func TestRunStepCommandKillsTermIgnoringProcessGroup(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := runStepCommand(ctx, dir, scriptPath)
+		_, err := runStepCommand(ctx, log.NewNopLogger(), dir, scriptPath)
 		errCh <- err
 	}()
 

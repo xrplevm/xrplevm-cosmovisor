@@ -1,6 +1,7 @@
 package cosmovisor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -392,7 +393,7 @@ func (l Launcher) RunContext(ctx context.Context, args []string, stdin io.Reader
 		if needsUpdate {
 			l.logger.Info("stop requested, skipping upgrade")
 		}
-		return false, nil
+		return false, err
 	}
 	if err != nil || !needsUpdate {
 		return false, err
@@ -492,7 +493,7 @@ func (l Launcher) waitForUpgradeOrExit(ctx context.Context, cmd *exec.Cmd) (bool
 		l.fw.Stop()
 		if ctx.Err() != nil {
 			<-cmdDone
-			return false, nil
+			return false, cmdErr
 		}
 		// upgrade - kill the process and restart
 		l.logger.Info("daemon shutting down in an attempt to restart")
@@ -520,12 +521,9 @@ func (l Launcher) waitForUpgradeOrExit(ctx context.Context, cmd *exec.Cmd) (bool
 		}
 	case <-cmdDone:
 		l.fw.Stop()
-		if ctx.Err() != nil {
-			return false, nil
-		}
 		// no error -> command exits normally (eg. short command like `gaiad version`)
-		if cmdErr == nil {
-			return false, nil
+		if ctx.Err() != nil || cmdErr == nil {
+			return false, cmdErr
 		}
 		// A failed diagnostic command, such as status, must not start the upgrade.
 		if !isStartCommand(l.fw.appArgs) {
@@ -817,33 +815,52 @@ func (l Launcher) doBackup(ctx context.Context) error {
 
 var stepCommandWaitDelay = 5 * time.Second
 
-func runStepCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+func runStepCommand(ctx context.Context, logger log.Logger, dir, name string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
+	var out bytes.Buffer
+	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard // A pipe, so that Wait also waits for children that hold stderr.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		sig, ok := stopSignalFromContext(ctx).(syscall.Signal)
-		if !ok {
-			sig = syscall.SIGTERM
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	// Wait returns when the command and the children that hold its output end.
+	var cmdErr error
+	done := make(chan struct{})
+	go func() {
+		cmdErr = cmd.Wait()
+		close(done)
+	}()
+
+	ticker := time.NewTicker(warnInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-done:
+			if ctx.Err() == nil {
+				return out.Bytes(), cmdErr
+			}
+		case <-ticker.C:
+			logger.Warn("still waiting for the command and the background processes that hold its output. Redirect the output of processes that must keep running", "command", name)
+		case <-ctx.Done():
 		}
-		err := syscall.Kill(-cmd.Process.Pid, sig)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
 	}
-	cmd.WaitDelay = stepCommandWaitDelay
-	out, err := cmd.Output()
-	if cmd.Process != nil && (ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)) {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+
+	sig, ok := stopSignalFromContext(ctx).(syscall.Signal)
+	if !ok {
+		sig = syscall.SIGTERM
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
+	_ = syscall.Kill(-cmd.Process.Pid, sig)
+	select {
+	case <-done:
+	case <-time.After(stepCommandWaitDelay):
 	}
-	return out, err
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	return nil, ctx.Err()
 }
 
 // doCustomPreUpgrade executes the custom preupgrade script if provided.
@@ -893,7 +910,7 @@ func (l Launcher) doCustomPreUpgrade(ctx context.Context) error {
 	}
 
 	// Run preupgradeFile
-	result, err := runStepCommand(ctx, l.cfg.Home, preupgradeFile, upgradePlan.Name, fmt.Sprintf("%d", upgradePlan.Height))
+	result, err := runStepCommand(ctx, l.logger, l.cfg.Home, preupgradeFile, upgradePlan.Name, fmt.Sprintf("%d", upgradePlan.Height))
 	if err != nil {
 		return err
 	}
@@ -937,7 +954,7 @@ func (l *Launcher) doPreUpgrade(ctx context.Context) error {
 }
 
 func (l *Launcher) executePreUpgradeCmd(ctx context.Context) error {
-	result, err := runStepCommand(ctx, "", l.cfg.UpgradeBin(l.fw.currentInfo.Name), "pre-upgrade")
+	result, err := runStepCommand(ctx, l.logger, "", l.cfg.UpgradeBin(l.fw.currentInfo.Name), "pre-upgrade")
 	if err != nil {
 		return err
 	}

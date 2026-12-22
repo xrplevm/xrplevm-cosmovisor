@@ -503,7 +503,7 @@ func TestNotifyStopSignalParentCancelStopsApp(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "RunContext did not stop when NotifyStopSignal parent canceled")
 	}
-	require.NoError(t, runErr)
+	require.EqualError(t, runErr, "exit status 143")
 	require.False(t, doUpgrade)
 	require.NotPanics(t, func() {
 		stop()
