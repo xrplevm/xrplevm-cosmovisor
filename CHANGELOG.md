@@ -36,6 +36,11 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 ## [Unreleased]
 
+### Features
+
+* Add `DAEMON_UPGRADE_BINARY_RETRY_INTERVAL` (`0` or `>= 1s`) to keep `cosmovisor` waiting and retrying until the upgrade binary is published or placed on disk.
+* Support `-ldflags "-X main.version=..."` overrides in `cosmovisor version`, standalone GoReleaser releases for `linux`/`darwin` (`amd64`/`arm64`, dropping Windows builds), and multi-arch GHCR Docker images (`linux/amd64`, `linux/arm64`).
+
 ### Improvements
 
 * [#23720](https://github.com/cosmos/cosmos-sdk/pull/23720) Get block height from db after node execution fails
@@ -44,6 +49,25 @@ Ref: https://keepachangelog.com/en/1.0.0/
 
 * [#23683](https://github.com/cosmos/cosmos-sdk/pull/23683) Replace `SigInt` with `SigTerm` to gracefully shutdown the process.
 * [#26526](https://github.com/cosmos/cosmos-sdk/pull/26526) Buffer the `cmdDone` and `psChan` channels in `WaitForUpgradeOrExit` so the `cmd.Wait` / `Process.Wait` goroutines do not leak on the upgrade and shutdown-grace-timeout paths.
+* Correct the help of `add-batch-upgrade`: `--upgrade-file` takes a headerless CSV file, not a JSON array, and the batch upgrade file is written to the data directory, not to the upgrade directory.
+* Check the upgrade height after a daemon failure without writing to the CometBFT block store. The exception is a GoLevelDB store that a crash left with two journals: `cosmovisor` recovers it to read the height. Honor `db_backend` and `db_dir` for GoLevelDB and PebbleDB.
+* Detect a replacement upgrade at an earlier height when a pending manual plan reuses the running upgrade's name.
+* Support `--unsafe-skip-upgrades` with `=`, comma-separated values, and repeated flags.
+* Leave the app running when the height of the upgrade plan in `upgrade-info.json` is given in `--unsafe-skip-upgrades`. Before, a restart with this flag after a halt at that height stopped the app again and exited with code 0.
+* Fail the upgrade when the `pre-upgrade` command of the application cannot be run or ends with an exit code other than `0`, `1` or `31`. Before, such a result was logged as `pre-upgrade successful` and the upgrade continued.
+* Cancel in-flight `<daemon> status` probes and wait for the file watcher goroutine on stop.
+* Refresh the watcher's current binary across upgrades and wait for killed app processes to exit before starting upgrade steps.
+* Avoid panicking on partial `upgrade-info.json` writes, fix the empty-file retry loop, and ignore stderr in `<daemon> status`.
+* Register Viper defaults for all config keys in `GetConfigFromFile` so minimal `config.toml` files do not panic on a zero poll interval, reject negative durations, and honor environment overrides.
+* Atomically write `upgrade-info.json` (including in `BatchUpgradeWatcher`, `add-upgrade`, and `upgrade-info.json.batch` in `add-batch-upgrade`) and `add-upgrade` binaries with fsync before atomically swapping the `current` symlink, preventing symlink loss on crashes and restarts and failing instead of silently downgrading a broken `current` link to `genesis`.
+* Unify `SIGINT`/`SIGTERM`/`SIGQUIT` handling under one process-wide context (forwarding repeated signals) across app runs, relaunches, `BatchUpgradeWatcher`, atomic unique same-day data backups (with mid-file cancellation and stale temp cleanup), `DAEMON_RESTART_DELAY`, and pre-upgrade child processes.
+* Stage upgrade downloads for `run` and `prepare-upgrade` in unique `upgrades/%download-*` directories using a single-pass, context-aware, timeout-bounded downloader that enforces `DAEMON_DOWNLOAD_MUST_HAVE_CHECKSUM` on selected binary URLs, enables `.netrc` safely when present, avoids double-downloading archives, disables keep-alive pooling across retries, rejects symlinked `bin/` or daemon binaries in extracted archives and local copies, and checks for non-empty binaries.
+* Normalize upgrade names to lower case in `prepare-upgrade` unless `COSMOVISOR_DISABLE_RECASE=true`.
+* Make `prepare-upgrade` compare an installed executable with the scheduled download and report a mismatch without replacing the local file.
+* Ensure the upgrade binary is in place before running backups and hooks, and run app `pre-upgrade` before switching `current`.
+* Allow copy-on-write backups on supported filesystems. Compare the backup with the node data only when retrying a failed upgrade. Reuse a matching backup instead of making a full copy on every retry. Reject changed `start` arguments before the old daemon can modify the data.
+* Keep manual upgrade plans readable by the service user when root schedules or reschedules an upgrade. Preserve permissions when reinstalling an identical, usable plan so backup verification can succeed. Warn if permissions prevent the service from reading the plan.
+* Warn when backups copy links instead of external data. A failed upgrade with linked data can require operator intervention before retrying. Document how to resume a manual upgrade without starting the old daemon.
 
 ## v1.7.1 - 2025-01-12
 

@@ -41,6 +41,7 @@ type cosmovisorEnv struct {
 	CustomPreupgrade         string
 	DisableRecase            string
 	ShutdownGrace            string
+	UpgradeBinRetryInterval  string
 }
 
 type envMap struct {
@@ -58,6 +59,7 @@ func (c cosmovisorEnv) ToMap() map[string]envMap {
 		EnvRestartUpgrade:           {val: c.RestartUpgrade, allowEmpty: false},
 		EnvRestartDelay:             {val: c.RestartDelay, allowEmpty: false},
 		EnvShutdownGrace:            {val: c.ShutdownGrace, allowEmpty: false},
+		EnvUpgradeBinRetryInterval:  {val: c.UpgradeBinRetryInterval, allowEmpty: false},
 		EnvSkipBackup:               {val: c.SkipBackup, allowEmpty: false},
 		EnvDataBackupPath:           {val: c.DataBackupPath, allowEmpty: false},
 		EnvInterval:                 {val: c.Interval, allowEmpty: false},
@@ -87,6 +89,8 @@ func (c *cosmovisorEnv) Set(envVar, envVal string) {
 		c.RestartDelay = envVal
 	case EnvShutdownGrace:
 		c.ShutdownGrace = envVal
+	case EnvUpgradeBinRetryInterval:
+		c.UpgradeBinRetryInterval = envVal
 	case EnvSkipBackup:
 		c.SkipBackup = envVal
 	case EnvDataBackupPath:
@@ -394,6 +398,101 @@ func (s *argsTestSuite) TestTimeFormat() {
 	check(time.Kitchen, time.Kitchen, false, "should handle kitchen value")
 }
 
+func (s *argsTestSuite) TestUpgradeBinaryRetryInterval() {
+	initialEnv := s.clearEnv()
+	defer s.setEnv(nil, initialEnv)
+
+	home := s.setUpDir()
+	s.T().Setenv(EnvHome, home)
+	s.T().Setenv(EnvName, "test")
+	s.T().Setenv(EnvSkipBackup, "true")
+
+	writeConfigFile := func(val string) string {
+		content := fmt.Sprintf("daemon_home = %q\ndaemon_name = \"test\"\nunsafe_skip_backup = true\n", home)
+		if val != "" {
+			content += fmt.Sprintf("daemon_upgrade_binary_retry_interval = %q\n", val)
+		}
+		path := filepath.Join(home, rootName, "config.toml")
+		s.Require().NoError(os.WriteFile(path, []byte(content), 0o600))
+		return path
+	}
+
+	loaders := map[string]func(val string) (*Config, error){
+		"env": func(val string) (*Config, error) {
+			s.T().Setenv(EnvUpgradeBinRetryInterval, val)
+			return GetConfigFromEnv(false)
+		},
+		"env with a config file that lacks the key": func(val string) (*Config, error) {
+			s.T().Setenv(EnvUpgradeBinRetryInterval, val)
+			return GetConfigFromFile(writeConfigFile(""))
+		},
+		"config file": func(val string) (*Config, error) {
+			return GetConfigFromFile(writeConfigFile(val))
+		},
+	}
+	cases := []struct {
+		val         string
+		expected    time.Duration
+		expectedErr string
+	}{
+		{val: "", expected: 0},
+		{val: "0", expected: 0},
+		{val: "1s", expected: time.Second},
+		{val: "5s", expected: 5 * time.Second},
+		{val: "500ms", expectedErr: "must be 0 or at least 1s"},
+		{val: "-5s", expectedErr: "must be 0 or at least 1s"},
+		{val: "bad", expectedErr: "invalid duration"},
+	}
+
+	for name, load := range loaders {
+		for _, tc := range cases {
+			s.Run(fmt.Sprintf("%s %q", name, tc.val), func() {
+				cfg, err := load(tc.val)
+				if tc.expectedErr != "" {
+					s.Require().ErrorContains(err, tc.expectedErr)
+					return
+				}
+				s.Require().NoError(err)
+				s.Require().Equal(tc.expected, cfg.UpgradeBinRetryInterval)
+			})
+		}
+	}
+
+	for _, tc := range cases {
+		s.Run(fmt.Sprintf("env skipValidate %q", tc.val), func() {
+			s.T().Setenv(EnvUpgradeBinRetryInterval, tc.val)
+			cfg, err := GetConfigFromEnv(true)
+			s.Require().NoError(err)
+			s.Require().Equal(tc.expected, cfg.UpgradeBinRetryInterval)
+		})
+	}
+
+	s.Run("env 0 overrides non-zero config file value", func() {
+		cfgPath := writeConfigFile("5s")
+		s.T().Setenv(EnvUpgradeBinRetryInterval, "0")
+		cfg, err := GetConfigFromFile(cfgPath)
+		s.Require().NoError(err)
+		s.Require().Equal(time.Duration(0), cfg.UpgradeBinRetryInterval)
+	})
+
+	s.Run("Export integer nanoseconds round-trip", func() {
+		exportHome := s.setUpDir()
+		s.T().Setenv(EnvUpgradeBinRetryInterval, "")
+		orig := Config{
+			Home:                    exportHome,
+			Name:                    "test",
+			PollInterval:            300 * time.Millisecond,
+			UnsafeSkipBackup:        true,
+			UpgradeBinRetryInterval: 5 * time.Second,
+		}
+		path, err := orig.Export()
+		s.Require().NoError(err)
+		loaded, err := GetConfigFromFile(path)
+		s.Require().NoError(err)
+		s.Require().Equal(5*time.Second, loaded.UpgradeBinRetryInterval)
+	})
+}
+
 func (s *argsTestSuite) TestDetailString() {
 	home := "/home"
 	name := "test-name"
@@ -401,6 +500,7 @@ func (s *argsTestSuite) TestDetailString() {
 	downloadMustHaveChecksum := true
 	restartAfterUpgrade := true
 	pollInterval := 406 * time.Millisecond
+	upgradeBinRetryInterval := 5 * time.Second
 	unsafeSkipBackup := false
 	dataBackupPath := "/home"
 	preupgradeMaxRetries := 8
@@ -411,6 +511,7 @@ func (s *argsTestSuite) TestDetailString() {
 		DownloadMustHaveChecksum: downloadMustHaveChecksum,
 		RestartAfterUpgrade:      restartAfterUpgrade,
 		PollInterval:             pollInterval,
+		UpgradeBinRetryInterval:  upgradeBinRetryInterval,
 		UnsafeSkipBackup:         unsafeSkipBackup,
 		DataBackupPath:           dataBackupPath,
 		PreUpgradeMaxRetries:     preupgradeMaxRetries,
@@ -424,6 +525,7 @@ func (s *argsTestSuite) TestDetailString() {
 		fmt.Sprintf("%s: %t", EnvDownloadMustHaveChecksum, downloadMustHaveChecksum),
 		fmt.Sprintf("%s: %t", EnvRestartUpgrade, restartAfterUpgrade),
 		fmt.Sprintf("%s: %s", EnvInterval, pollInterval),
+		fmt.Sprintf("%s: %s", EnvUpgradeBinRetryInterval, upgradeBinRetryInterval),
 		fmt.Sprintf("%s: %t", EnvSkipBackup, unsafeSkipBackup),
 		fmt.Sprintf("%s: %s", EnvDataBackupPath, home),
 		fmt.Sprintf("%s: %d", EnvPreupgradeMaxRetries, preupgradeMaxRetries),
@@ -519,13 +621,13 @@ func (s *argsTestSuite) TestGetConfigFromEnv() {
 		},
 		{
 			name:             "all good",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "true", "10s"},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "true", "10s", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, false, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", true, 10000000000),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "nothing set",
-			envVals:          cosmovisorEnv{"", "", "", "", "", "", "", "", "", "", "false", "false", "", "", "", ""},
+			envVals:          cosmovisorEnv{"", "", "", "", "", "", "", "", "", "", "false", "false", "", "", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 3,
 		},
@@ -533,234 +635,234 @@ func (s *argsTestSuite) TestGetConfigFromEnv() {
 		// timeformat tests are done in the TestTimeFormat
 		{
 			name:             "download bin bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "bad", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "bad", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "download bin not set",
-			envVals:          cosmovisorEnv{absPath, "testname", "", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "download bin true",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, false, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "download bin false",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "download ensure checksum true",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "false", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "false", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, false, false, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "restart upgrade bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "bad", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "bad", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "restart upgrade not set",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, true, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "restart upgrade true",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "true", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "true", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, true, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "restart upgrade true",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, false, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "skip unsafe backups bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "bad", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "bad", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "skip unsafe backups not set",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, false, 600, false, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "skip unsafe backups true",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "true", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, false, 600, true, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "skip unsafe backups false",
-			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "true", "true", "false", "600ms", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", true, true, false, 600, false, absPath, 303, 1, "localhost:9090", false, true, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "poll interval bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "bad", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "bad", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "poll interval 0",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "0", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "0", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "poll interval not set",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "", "1", "false", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "", "1", "false", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 300, 1, "localhost:9090", false, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "poll interval 600",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "600", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "600", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "poll interval 1s",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "1s", "1", "false", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "1s", "1", "false", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 1000, 1, "localhost:9090", false, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "poll interval -3m",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "-3m", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "-3m", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "restart delay bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "bad", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "bad", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "restart delay 0",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "0", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "0", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "restart delay not set",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "", "false", "", "303ms", "1", "false", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "", "false", "", "303ms", "1", "false", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 0, false, absPath, 303, 1, "localhost:9090", false, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "restart delay 600",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600", "false", "", "300ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600", "false", "", "300ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "restart delay 1s",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "1s", "false", "", "303ms", "1", "false", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "1s", "false", "", "303ms", "1", "false", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 1000, false, absPath, 303, 1, "localhost:9090", false, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "restart delay -3m",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "-3m", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "-3m", "false", "", "303ms", "1", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "prepupgrade max retries bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "bad", "false", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "bad", "false", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "prepupgrade max retries 0",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "0", "false", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "0", "false", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", false, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "prepupgrade max retries not set",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "false", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "false", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", false, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "prepupgrade max retries 5",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "5", "false", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "5", "false", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 5, "localhost:9090", false, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "disable logs bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "5", "bad", "true", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "5", "bad", "true", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "disable logs good",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", true, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "disable logs color bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "5", "true", "bad", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "5", "true", "bad", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "disable logs color good",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "false", "kitchen", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "false", "kitchen", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", true, false, time.Kitchen, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "disable logs timestamp",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "false", "", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "false", "", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", true, false, "", "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "enable rf3339 logs timestamp",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", true, true, time.RFC3339, "preupgrade.sh", false, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "invalid logs timestamp format",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "invalid", "preupgrade.sh", "", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "invalid", "preupgrade.sh", "", "", ""},
 			expectedCfg:      nil,
 			expectedErrCount: 1,
 		},
 		{
 			name:             "disable recase good",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "true", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "true", "", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", true, true, time.RFC3339, "preupgrade.sh", true, 0),
 			expectedErrCount: 0,
 		},
 		{
 			name:             "disable recase bad",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "bad", ""},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "bad", "", ""},
 			expectedErrCount: 1,
 		},
 		{
 			name:             "shutdown grace good",
-			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "true", "15s"},
+			envVals:          cosmovisorEnv{absPath, "testname", "false", "true", "false", "600ms", "false", "", "406ms", "", "true", "true", "rfc3339", "preupgrade.sh", "true", "15s", ""},
 			expectedCfg:      newConfig(absPath, "testname", false, true, false, 600, false, absPath, 406, 0, "localhost:9090", true, true, time.RFC3339, "preupgrade.sh", true, 15000000000),
 			expectedErrCount: 0,
 		},
@@ -811,9 +913,20 @@ func (s *argsTestSuite) setupConfig(home string) string {
 }
 
 func (s *argsTestSuite) TestConfigFromFile() {
+	initialEnv := s.clearEnv()
+	defer s.setEnv(nil, initialEnv)
+
 	home := s.setUpDir()
 	// create a config file
 	cfgFilePath := s.setupConfig(home)
+	minimalCfgPath := filepath.Join(home, rootName, "minimal.toml")
+	s.Require().NoError(os.WriteFile(minimalCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\n", home), 0o600))
+	zeroPollCfgPath := filepath.Join(home, rootName, "zeropoll.toml")
+	s.Require().NoError(os.WriteFile(zeroPollCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\ndaemon_poll_interval = \"0s\"\n", home), 0o600))
+	negRestartCfgPath := filepath.Join(home, rootName, "negrestart.toml")
+	s.Require().NoError(os.WriteFile(negRestartCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\ndaemon_restart_delay = \"-1s\"\n", home), 0o600))
+	negGraceCfgPath := filepath.Join(home, rootName, "neggrace.toml")
+	s.Require().NoError(os.WriteFile(negGraceCfgPath, fmt.Appendf(nil, "daemon_home = %q\ndaemon_name = \"test\"\ndaemon_shutdown_grace = \"-1s\"\n", home), 0o600))
 
 	testCases := []struct {
 		name          string
@@ -845,6 +958,42 @@ func (s *argsTestSuite) TestConfigFromFile() {
 			},
 		},
 		{
+			name: "minimal config uses defaults and honors env overrides for omitted keys",
+			expectedCfg: func() *Config {
+				return newConfig(home, "test", true, false, true, 0, false, home, 300, 0, "localhost:9090", false, true, time.Kitchen, "", false, 0)
+			},
+			filePath:      minimalCfgPath,
+			expectedError: "",
+			malleate: func() {
+				s.clearEnv()
+				os.Setenv(EnvDownloadBin, "true")
+			},
+		},
+		{
+			name:          "zero poll interval in config file is rejected",
+			filePath:      zeroPollCfgPath,
+			expectedError: "DAEMON_POLL_INTERVAL",
+			malleate: func() {
+				s.clearEnv()
+			},
+		},
+		{
+			name:          "negative restart delay in config file is rejected",
+			filePath:      negRestartCfgPath,
+			expectedError: "DAEMON_RESTART_DELAY",
+			malleate: func() {
+				s.clearEnv()
+			},
+		},
+		{
+			name:          "negative shutdown grace in config file is rejected",
+			filePath:      negGraceCfgPath,
+			expectedError: "DAEMON_SHUTDOWN_GRACE",
+			malleate: func() {
+				s.clearEnv()
+			},
+		},
+		{
 			name: "empty config file path will load config from ENV variables",
 			expectedCfg: func() *Config {
 				return newConfig(home, "test", true, true, true, 406, false, home, 8, 0, "localhost:9090", false, true, time.Kitchen, "", true, 10000000000)
@@ -852,7 +1001,7 @@ func (s *argsTestSuite) TestConfigFromFile() {
 			filePath:      "",
 			expectedError: "",
 			malleate: func() {
-				s.setEnv(s.T(), &cosmovisorEnv{home, "test", "true", "true", "true", "406ms", "false", home, "8ms", "0", "false", "true", "kitchen", "", "true", "10s"})
+				s.setEnv(s.T(), &cosmovisorEnv{home, "test", "true", "true", "true", "406ms", "false", home, "8ms", "0", "false", "true", "kitchen", "", "true", "10s", ""})
 			},
 		},
 	}
@@ -862,7 +1011,7 @@ func (s *argsTestSuite) TestConfigFromFile() {
 			tc.malleate()
 			actualCfg, err := GetConfigFromFile(tc.filePath)
 			if tc.expectedError != "" {
-				s.Require().NoError(err)
+				s.Require().Error(err)
 				s.Require().Contains(err.Error(), tc.expectedError)
 				return
 			}

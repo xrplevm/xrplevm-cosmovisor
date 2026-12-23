@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -33,9 +32,7 @@ func NewAddUpgradeCmd() *cobra.Command {
 func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgradeName, executablePath, upgradeInfoPath string) error {
 	logger := cfg.Logger(os.Stdout)
 
-	if !cfg.DisableRecase {
-		upgradeName = strings.ToLower(upgradeName)
-	}
+	upgradeName = cosmovisor.UpgradeName(upgradeName, cfg.DisableRecase)
 
 	if _, err := os.Stat(executablePath); err != nil {
 		if os.IsNotExist(err) {
@@ -57,12 +54,16 @@ func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgrade
 		return fmt.Errorf("failed to read binary: %w", err)
 	}
 
-	if err := saveOrAbort(cfg.UpgradeBin(upgradeName), executableData, force); err != nil {
+	bin := cfg.UpgradeBin(upgradeName)
+	if err := checkOverwrite(bin, force); err != nil {
 		return err
+	}
+	if err := cosmovisor.AtomicWriteFile(bin, executableData, 0o755); err != nil {
+		return fmt.Errorf("failed to write file to location: %w", err)
 	}
 
 	logger.Info(fmt.Sprintf("Using %s for %s upgrade", executablePath, upgradeName))
-	logger.Info(fmt.Sprintf("Upgrade binary located at %s", cfg.UpgradeBin(upgradeName)))
+	logger.Info(fmt.Sprintf("Upgrade binary located at %s", bin))
 
 	if upgradeHeight > 0 {
 		plan := upgradetypes.Plan{Name: upgradeName, Height: upgradeHeight}
@@ -76,8 +77,11 @@ func addUpgrade(cfg *cosmovisor.Config, force bool, upgradeHeight int64, upgrade
 			return fmt.Errorf("failed to marshal upgrade plan: %w", err)
 		}
 
-		if err := saveOrAbort(upgradeInfoPath, planData, force); err != nil {
-			return err
+		if err = checkOverwrite(upgradeInfoPath, force); err == nil {
+			err = cosmovisor.WriteManualUpgradeInfo(upgradeInfoPath, planData)
+		}
+		if err != nil {
+			return fmt.Errorf("binary installed at %s but upgrade not scheduled: %w", bin, err)
 		}
 
 		logger.Info(fmt.Sprintf("%s created, %s upgrade binary will switch at height %d", upgradeInfoPath, upgradeName, upgradeHeight))
@@ -122,19 +126,13 @@ func addUpgradeCmd(cmd *cobra.Command, args []string) error {
 	return addUpgrade(cfg, force, upgradeHeight, upgradeName, executablePath, cfg.UpgradeInfoFilePath())
 }
 
-// saveOrAbort saves data to path or aborts if file exists and force is false
-func saveOrAbort(path string, data []byte, force bool) error {
+func checkOverwrite(path string, force bool) error {
 	if _, err := os.Stat(path); err == nil {
 		if !force {
 			return fmt.Errorf("file already exists at %s", path)
 		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("failed to check if file exists: %w", err)
-	}
-
-	//nolint:gosec // We need broader permissions to make it executable
-	if err := os.WriteFile(path, data, 0o755); err != nil {
-		return fmt.Errorf("failed to write binary to location: %w", err)
 	}
 
 	return nil

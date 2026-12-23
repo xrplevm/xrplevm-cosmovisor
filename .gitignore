@@ -1,1 +1,6 @@
 /cosmovisor
+/cosmovisor.exe
+/dist/
+coverage.out
+*.coverprofile
+*.test

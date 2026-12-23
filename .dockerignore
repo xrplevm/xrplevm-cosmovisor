@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+.golangci.yml
+.goreleaser.yml
+.agents
+dist
+testdata
+**/*_test.go
+CHANGELOG.md
+Makefile
+README.md
+cosmovisor
+cosmovisor.exe
+coverage.out
+*.coverprofile
+*.test
